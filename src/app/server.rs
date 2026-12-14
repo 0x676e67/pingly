@@ -1493,6 +1493,40 @@ mod tests {
         }
     }
 
+    async fn get_http3_analysis(
+        send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+        port: u16,
+        path: &str,
+    ) -> (serde_json::Value, usize) {
+        let request = Request::get(format!("https://localhost:{port}{path}"))
+            .header(header::USER_AGENT, "pingly-http3-integration")
+            .body(())
+            .expect("HTTP/3 request should build");
+        let mut stream = send_request
+            .send_request(request)
+            .await
+            .expect("HTTP/3 request should start");
+        stream.finish().await.expect("HTTP/3 request should finish");
+
+        let response = stream
+            .recv_response()
+            .await
+            .expect("HTTP/3 response headers should arrive");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let mut body = Vec::new();
+        while let Some(mut chunk) = stream
+            .recv_data()
+            .await
+            .expect("HTTP/3 response body should be readable")
+        {
+            let remaining = chunk.remaining();
+            body.extend_from_slice(&chunk.copy_to_bytes(remaining));
+        }
+        let analysis = serde_json::from_slice(&body).expect("analysis response should be JSON");
+        (analysis, body.len())
+    }
+
     async fn run_http3_server_test() {
         let (acceptor, certificate) = test_acceptor();
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -1537,37 +1571,8 @@ mod tests {
             .expect("HTTP/3 client should initialize");
         let driver_task = tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
 
-        let request = Request::get(format!(
-            "https://localhost:{}/api/http3",
-            server_addr.port()
-        ))
-        .header(header::USER_AGENT, "pingly-http3-integration")
-        .body(())
-        .expect("HTTP/3 request should build");
-        let mut stream = send_request
-            .send_request(request)
-            .await
-            .expect("HTTP/3 request should start");
-        stream.finish().await.expect("HTTP/3 request should finish");
-
-        let response = stream
-            .recv_response()
-            .await
-            .expect("HTTP/3 response headers should arrive");
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let mut body = Vec::new();
-        while let Some(mut chunk) = stream
-            .recv_data()
-            .await
-            .expect("HTTP/3 response body should be readable")
-        {
-            let remaining = chunk.remaining();
-            body.extend_from_slice(&chunk.copy_to_bytes(remaining));
-        }
-        let analysis: serde_json::Value =
-            serde_json::from_slice(&body).expect("analysis response should be JSON");
-
+        let (analysis, body_len) =
+            get_http3_analysis(&mut send_request, server_addr.port(), "/api/http3").await;
         assert_eq!(analysis["http_version"], "HTTP/3.0");
         assert!(analysis["http3"]["h3_text"].is_string());
         assert!(analysis["http3"]["events"]
@@ -1575,7 +1580,37 @@ mod tests {
             .is_some_and(|events| !events.is_empty()));
         assert_eq!(analysis["http3"]["streams"][0]["path"], "/api/http3");
 
-        drop(stream);
+        // The first response becomes visible in the next request's connection snapshot.
+        let (history, _) = get_http3_analysis(
+            &mut send_request,
+            server_addr.port(),
+            "/api/http3?connection=reuse",
+        )
+        .await;
+        let response = history["http3"]["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event["stream_id"] == 0
+                    && event["direction"] == "ServerToClient"
+                    && event["event_type"] != "StopSending"
+            })
+            .collect::<Vec<_>>();
+        let [headers, data, grease, fin] = response.as_slice() else {
+            panic!("unexpected first response events: {response:?}");
+        };
+        assert_eq!(headers["frame_type"], "Headers");
+        assert_eq!(data["frame_type"], "Data");
+        assert_eq!(data["length"], body_len);
+        assert_eq!(grease["frame_type"], "Grease");
+        assert_eq!(grease["payload"], hex::encode(b"grease"));
+        assert_eq!(grease["length"], 6);
+        assert_eq!(fin["event_type"], "Finished");
+        assert_eq!(
+            history["http3"]["streams"][0]["server_payload_bytes"],
+            headers["length"].as_u64().unwrap() + body_len as u64 + 6
+        );
 
         let request = Request::post(format!(
             "https://localhost:{}/api/http3",
