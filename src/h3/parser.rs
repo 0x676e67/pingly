@@ -712,6 +712,29 @@ mod tests {
     }
 
     #[test]
+    fn control_stream_accepts_empty_priority_updates_and_following_frames() {
+        for (type_id, target) in [(0x0f_0700, 0), (0x0f_0701, 1)] {
+            let mut input = vec![0x00, 0x04, 0x00];
+            varint::encode(type_id, &mut input).unwrap();
+            input.extend_from_slice(&[0x01, target, 0x21, 0x00]);
+
+            let frames = parse_unidirectional_stream(&input).unwrap();
+            let [Frame::Settings(_), Frame::PriorityUpdate(update), Frame::Opaque(next)] =
+                frames.as_slice()
+            else {
+                panic!("expected SETTINGS, PRIORITY_UPDATE, and GREASE");
+            };
+            assert_eq!(update.frame_type, FrameType::from(type_id));
+            assert_eq!(update.prioritized_element_id, u64::from(target));
+            assert!(update.priority.is_empty());
+            assert_eq!(next.frame_type, FrameType::Grease);
+
+            let json = serde_json::to_value(&frames).unwrap();
+            assert_eq!(serde_json::from_value::<Vec<Frame>>(json).unwrap(), frames);
+        }
+    }
+
+    #[test]
     fn request_and_response_directions_decode_message_frames() {
         let mut block = BytesMut::from(&[0x00, 0x00, 0xd1, 0x51, 0x0a][..]);
         block.extend_from_slice(b"/api/http3");
