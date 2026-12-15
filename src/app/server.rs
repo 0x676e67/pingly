@@ -1446,6 +1446,7 @@ mod tests {
     use rcgen::{CertificateParams, KeyPair, SanType};
     use tokio::time::timeout;
     use tokio_rustls::rustls::{
+        crypto::aws_lc_rs,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
         ClientConfig, RootCertStore, ServerConfig,
     };
@@ -1649,7 +1650,9 @@ mod tests {
             .expect("certificate generation should succeed");
         let certificate_der = certificate.der().clone();
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
-        let mut config = ServerConfig::builder()
+        let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("provider should support the default TLS versions")
             .with_no_client_auth()
             .with_single_cert(vec![certificate_der.clone()], private_key)
             .expect("server certificate should be valid");
@@ -1664,7 +1667,9 @@ mod tests {
         roots
             .add(certificate)
             .expect("server certificate should be trusted");
-        let mut config = ClientConfig::builder()
+        let mut config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("provider should support the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
         config.alpn_protocols = vec![b"h3".to_vec()];
