@@ -272,6 +272,8 @@ pub struct PriorityUpdateFrame {
     pub prioritized_element_id_length: usize,
 
     /// Complete RFC 9218 Priority Field Value carried as ASCII text.
+    /// An [empty dictionary](https://www.rfc-editor.org/rfc/rfc9651#section-4.2.2)
+    /// resets all priority parameters to their defaults.
     pub priority: Box<str>,
 }
 
@@ -279,6 +281,7 @@ pub struct PriorityUpdateFrame {
 ///
 /// The semantic frame type is derived from the numeric identifier, so registered,
 /// extension, GREASE, and genuinely unknown frames remain distinguishable.
+/// Older captures of DATA and PRIORITY_UPDATE also round-trip in this form.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "OpaqueFrameRepr")]
 pub struct OpaqueFrame {
@@ -419,8 +422,8 @@ pub enum Http3FrameError {
         id: u64,
     },
 
-    /// A PRIORITY_UPDATE value was empty or contained non-ASCII bytes.
-    #[error("HTTP/3 PRIORITY_UPDATE value must be nonempty ASCII text")]
+    /// A PRIORITY_UPDATE value contained non-ASCII bytes.
+    #[error("HTTP/3 PRIORITY_UPDATE value must be ASCII text")]
     InvalidPriorityValue,
 }
 
@@ -544,7 +547,7 @@ enum FrameRepr {
     /// Saved PRIORITY_UPDATE frame.
     PriorityUpdate(PriorityUpdateFrame),
 
-    /// Saved frame without a dedicated decoded model.
+    /// Saved frame with an opaque payload.
     Opaque(OpaqueFrame),
 }
 
@@ -743,8 +746,8 @@ impl TryFrom<PriorityUpdateFrameRepr> for PriorityUpdateFrame {
         {
             return Err("HTTP/3 PRIORITY_UPDATE target is not a request stream");
         }
-        if repr.priority.is_empty() || !repr.priority.is_ascii() {
-            return Err("HTTP/3 PRIORITY_UPDATE value must be nonempty ASCII text");
+        if !repr.priority.is_ascii() {
+            return Err("HTTP/3 PRIORITY_UPDATE value must be ASCII text");
         }
         if !varint_width_supports(
             repr.prioritized_element_id,
@@ -808,15 +811,8 @@ impl TryFrom<OpaqueFrameRepr> for OpaqueFrame {
 
     fn try_from(repr: OpaqueFrameRepr) -> Result<Self, Self::Error> {
         let expected = FrameType::from(repr.type_id);
-        if matches!(
-            expected,
-            FrameType::Data
-                | FrameType::Headers
-                | FrameType::Settings
-                | FrameType::PriorityUpdateRequest
-                | FrameType::PriorityUpdatePush
-        ) {
-            return Err("a decoded HTTP/3 frame type cannot use OpaqueFrame");
+        if matches!(expected, FrameType::Headers | FrameType::Settings) {
+            return Err("HTTP/3 HEADERS and SETTINGS cannot use OpaqueFrame");
         }
         if expected.is_http2_reserved() {
             return Err("an HTTP/2-reserved frame type is forbidden in HTTP/3");
@@ -913,7 +909,7 @@ pub(super) fn parse_priority_update(
 
     let priority = payload
         .get(target_length..)
-        .filter(|value| !value.is_empty() && value.is_ascii())
+        .filter(|value| value.is_ascii())
         .ok_or(Http3FrameError::InvalidPriorityValue)?;
     let priority = std::str::from_utf8(priority)
         .map_err(|_| Http3FrameError::InvalidPriorityValue)?
@@ -1010,8 +1006,9 @@ mod tests {
     use serde_json::json;
 
     use super::{
-        parse_data, parse_priority_update, parse_settings, FrameType, HeaderField, Http3FrameError,
-        OpaqueFrame, Setting, SettingValue, SettingsFrame, StreamType, StreamTypeName,
+        parse_data, parse_priority_update, parse_settings, Frame, FrameType, HeaderField,
+        Http3FrameError, OpaqueFrame, Setting, SettingValue, SettingsFrame, StreamType,
+        StreamTypeName,
     };
     use crate::quic::varint;
 
@@ -1240,6 +1237,30 @@ mod tests {
     }
 
     #[test]
+    fn legacy_opaque_data_and_priority_updates_roundtrip() {
+        for (frame_type, type_id, payload) in [
+            ("Data", 0, ""),
+            ("Data", 0, "aabb"),
+            ("PriorityUpdateRequest", 0x0f_0700, "00753d31"),
+            ("PriorityUpdatePush", 0x0f_0701, "0169"),
+        ] {
+            let mut saved = json!({
+                "frame_type": frame_type,
+                "type_id": type_id,
+                "length": payload.len() / 2,
+                "payload": payload,
+            });
+            let opaque: OpaqueFrame = serde_json::from_value(saved.clone()).unwrap();
+            let frame: Frame = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(frame, Frame::Opaque(opaque));
+            assert_eq!(serde_json::to_value(frame).unwrap(), saved);
+
+            saved["length"] = json!(payload.len() / 2 + 1);
+            assert!(serde_json::from_value::<Frame>(saved).is_err());
+        }
+    }
+
+    #[test]
     fn data_preview_and_priority_update_preserve_wire_metadata() {
         let data = parse_data(&[0xaa; 80], 64);
         assert_eq!(data.length, 80);
@@ -1265,6 +1286,14 @@ mod tests {
         assert_eq!(
             parse_priority_update(FrameType::PriorityUpdateRequest, b"\x02u=1").unwrap_err(),
             Http3FrameError::InvalidPriorityTarget { id: 2 }
+        );
+        assert_eq!(
+            parse_priority_update(FrameType::PriorityUpdateRequest, b"\x40").unwrap_err(),
+            Http3FrameError::IncompletePriorityTarget
+        );
+        assert_eq!(
+            parse_priority_update(FrameType::PriorityUpdateRequest, b"\x00\xc3\xa9").unwrap_err(),
+            Http3FrameError::InvalidPriorityValue
         );
     }
 
