@@ -1,7 +1,7 @@
 //! H3 stream adapters that capture a bounded, bidirectional connection timeline.
 //!
-//! Captured bytes still flow to the H3 server unchanged. Request handlers keep references into the
-//! shared event log so fingerprints and stream summaries do not duplicate decoded frames.
+//! Request handlers reuse frames from the event log and retain fingerprint inputs separately
+//! when the timeline is full.
 
 use std::{
     collections::HashMap,
@@ -113,9 +113,38 @@ pub(in crate::server) struct Http3StreamEvent {
     pub(in crate::server) event: Http3EventData,
 }
 
-/// Shared bounds for parsing work and retained events on one connection.
+impl Http3StreamEvent {
+    fn belongs_to_request(&self, stream_id: u64) -> bool {
+        match &self.event {
+            Http3EventData::Frame {
+                frame: Frame::PriorityUpdate(update),
+            } => {
+                update.frame_type == pingly::h3::FrameType::PriorityUpdateRequest
+                    && update.prioritized_element_id == stream_id
+            }
+            _ => self.stream_kind != Http3StreamKind::Request || self.stream_id == stream_id,
+        }
+    }
+}
+
+/// Fingerprint inputs can outlive the connection's timeline budget.
+enum CapturedEvent {
+    Logged(usize),
+    Unlogged(Http3EventData),
+}
+
+impl CapturedEvent {
+    fn resolve<'a>(&'a self, events: &'a Http3EventCapture) -> Option<&'a Http3EventData> {
+        match self {
+            Self::Logged(index) => Some(&events.get(*index)?.event),
+            Self::Unlogged(event) => Some(event),
+        }
+    }
+}
+
+/// Shared bounds for the connection timeline.
 struct Http3CaptureBudget {
-    /// Decrypted HTTP/3 bytes admitted for inspection.
+    /// Decrypted HTTP/3 bytes admitted to the timeline.
     bytes: AtomicUsize,
 
     /// Events admitted to the connection timeline.
@@ -153,8 +182,8 @@ pub(in crate::server) struct SettingsCapture {
 
 /// State shared by SETTINGS inspection and delayed response analysis.
 struct SettingsCaptureInner {
-    /// Position of the first client SETTINGS frame in the shared event log.
-    event_index: OnceLock<usize>,
+    /// First client SETTINGS, even when the control stream arrives after the timeline fills.
+    event: OnceLock<CapturedEvent>,
 
     /// Event storage that owns the indexed SETTINGS frame.
     events: Http3EventCapture,
@@ -168,7 +197,7 @@ impl SettingsCapture {
     fn new(events: Http3EventCapture) -> Self {
         Self {
             inner: Arc::new(SettingsCaptureInner {
-                event_index: OnceLock::new(),
+                event: OnceLock::new(),
                 events,
                 ready: tokio::sync::Notify::new(),
             }),
@@ -177,8 +206,7 @@ impl SettingsCapture {
 
     /// Returns the first client SETTINGS frame, if the control stream has supplied it.
     pub(in crate::server) fn get(&self) -> Option<&SettingsFrame> {
-        let event = self.inner.events.get(*self.inner.event_index.get()?)?;
-        match &event.event {
+        match self.inner.event.get()?.resolve(&self.inner.events)? {
             Http3EventData::Frame {
                 frame: Frame::Settings(frame),
             } => Some(frame),
@@ -186,9 +214,9 @@ impl SettingsCapture {
         }
     }
 
-    /// Stores the first client SETTINGS event index and wakes pending request analysis.
-    fn set(&self, event_index: usize) {
-        if self.inner.event_index.set(event_index).is_ok() {
+    /// Stores the first client SETTINGS and wakes pending request analysis.
+    fn set(&self, event: CapturedEvent) {
+        if self.inner.event.set(event).is_ok() {
             self.inner.ready.notify_waiters();
         }
     }
@@ -212,25 +240,28 @@ impl SettingsCapture {
 /// Shared first HEADERS frame captured from one request stream.
 #[derive(Clone)]
 pub(in crate::server) struct HeadersCapture {
-    /// Position of the opening request HEADERS in the shared event log.
-    event_index: Arc<OnceLock<usize>>,
+    /// Stream whose events belong in a request-scoped analysis.
+    pub(in crate::server) stream_id: u64,
+
+    /// Opening request HEADERS.
+    event: Arc<OnceLock<CapturedEvent>>,
 
     /// Event storage that owns the indexed HEADERS frame.
     events: Http3EventCapture,
 }
 
 impl HeadersCapture {
-    fn new(events: Http3EventCapture) -> Self {
+    fn new(events: Http3EventCapture, stream_id: StreamId) -> Self {
         Self {
-            event_index: Arc::new(OnceLock::new()),
+            stream_id: stream_id.into_inner(),
+            event: Arc::new(OnceLock::new()),
             events,
         }
     }
 
     /// Returns the opening request HEADERS frame, when available.
     pub(in crate::server) fn get(&self) -> Option<&HeadersFrame> {
-        let event = self.events.get(*self.event_index.get()?)?;
-        match &event.event {
+        match self.event.get()?.resolve(&self.events)? {
             Http3EventData::Frame {
                 frame: Frame::Headers(frame),
             } => Some(frame),
@@ -238,8 +269,8 @@ impl HeadersCapture {
         }
     }
 
-    fn set(&self, event_index: usize) {
-        let _ = self.event_index.set(event_index);
+    fn set(&self, event: CapturedEvent) {
+        let _ = self.event.set(event);
     }
 }
 
@@ -309,10 +340,11 @@ impl Http3Capture {
     ///
     /// Concurrent `boxcar` writers can finish out of index order, so a count alone cannot map
     /// sparse storage indices to a dense JSON array reliably.
-    pub(in crate::server) fn event_snapshot(&self) -> Box<[usize]> {
+    pub(in crate::server) fn event_snapshot(&self, stream_id: Option<u64>) -> Box<[usize]> {
         self.inner
             .events
             .iter()
+            .filter(|(_, event)| stream_id.is_none_or(|id| event.belongs_to_request(id)))
             .map(|(event_index, _)| event_index)
             .collect()
     }
@@ -351,7 +383,7 @@ impl Http3Capture {
             return None;
         }
 
-        let headers = HeadersCapture::new(self.events());
+        let headers = HeadersCapture::new(self.events(), stream_id);
         requests.insert(stream_id, headers.clone());
         Some((
             headers,
@@ -378,7 +410,7 @@ impl Http3Capture {
         stream_id: StreamId,
         stream_kind: Http3StreamKind,
         mut frame: Frame,
-    ) -> Option<usize> {
+    ) -> CapturedEvent {
         if let Frame::Data(data) = &mut frame {
             data.truncate(HTTP3_DATA_PREVIEW_BYTES);
         }
@@ -406,9 +438,9 @@ impl Http3Capture {
         stream_id: StreamId,
         stream_kind: Http3StreamKind,
         event: Http3EventData,
-    ) -> Option<usize> {
+    ) -> CapturedEvent {
         if !self.inner.budget.admit_event() {
-            return None;
+            return CapturedEvent::Unlogged(event);
         }
 
         let elapsed_us = self
@@ -417,7 +449,7 @@ impl Http3Capture {
             .elapsed()
             .as_micros()
             .min(u128::from(u64::MAX)) as u64;
-        Some(self.inner.events.push(Http3StreamEvent {
+        CapturedEvent::Logged(self.inner.events.push(Http3StreamEvent {
             elapsed_us,
             direction,
             stream_id: stream_id.into_inner(),
@@ -461,7 +493,7 @@ impl StreamRecorder {
         }
     }
 
-    fn record_frame(&self, frame: Frame) -> Option<usize> {
+    fn record_frame(&self, frame: Frame) -> CapturedEvent {
         self.capture
             .record_frame(self.direction, self.stream_id, self.stream_kind, frame)
     }
@@ -500,6 +532,12 @@ struct ActiveCapture {
 
     /// Opening client HEADERS destination for a request stream.
     headers: Option<HeadersCapture>,
+}
+
+impl ActiveCapture {
+    fn needs_fingerprint(&self) -> bool {
+        self.headers.is_some() || self.settings.is_some()
+    }
 }
 
 /// Optional parser plus stream-state recorder for one QUIC direction.
@@ -573,20 +611,19 @@ impl CaptureParser {
         let (Some(active), Some(recorder)) = (&mut self.active, &mut self.recorder) else {
             return;
         };
-        if !recorder.capture.is_active() {
-            self.active = None;
-            return;
+        let admitted = if recorder.capture.is_active() {
+            recorder.capture.accept_bytes(bytes.len())
+        } else {
+            0
+        };
+        let (logged, remaining) = bytes.split_at(admitted);
+        let mut result = active.parser.push_into(logged, &mut active.frames);
+        let logged_frames = active.frames.len();
+        // The budget can end in the middle of the opening HEADERS or SETTINGS. Continue
+        // the same bounded parser until that frame is available, without extending the log.
+        if !remaining.is_empty() && active.needs_fingerprint() && result.is_ok() {
+            result = active.parser.push_into(remaining, &mut active.frames);
         }
-
-        let admitted = recorder.capture.accept_bytes(bytes.len());
-        if admitted == 0 {
-            self.active = None;
-            return;
-        }
-
-        let result = active
-            .parser
-            .push_into(&bytes[..admitted], &mut active.frames);
         if let Some(stream_type) = active.parser.stream_type() {
             recorder.stream_kind = match stream_type.name {
                 StreamTypeName::Control => Http3StreamKind::Control,
@@ -597,17 +634,21 @@ impl CaptureParser {
                 _ => Http3StreamKind::Other,
             };
         }
-        for frame in active.frames.drain(..) {
+        for (index, frame) in active.frames.drain(..).enumerate() {
             let is_settings = matches!(frame, Frame::Settings(_));
             let is_headers = matches!(frame, Frame::Headers(_));
-            let event_index = recorder.record_frame(frame);
+            let event = if index < logged_frames {
+                recorder.record_frame(frame)
+            } else {
+                CapturedEvent::Unlogged(Http3EventData::Frame { frame })
+            };
             if is_settings {
-                if let (Some(settings), Some(event_index)) = (&active.settings, event_index) {
-                    settings.set(event_index);
+                if let Some(settings) = active.settings.take() {
+                    settings.set(event);
                 }
             } else if is_headers {
-                if let (Some(headers), Some(event_index)) = (&active.headers, event_index) {
-                    headers.set(event_index);
+                if let Some(headers) = active.headers.take() {
+                    headers.set(event);
                 }
             }
         }
@@ -623,7 +664,9 @@ impl CaptureParser {
             return;
         }
 
-        if admitted < bytes.len() || active.parser.is_ignored() || !recorder.capture.is_active() {
+        if active.parser.is_ignored()
+            || (!active.needs_fingerprint() && !recorder.capture.is_active())
+        {
             self.active = None;
         }
     }
@@ -1188,7 +1231,7 @@ mod tests {
         let first = StreamId::try_from(0).unwrap();
         let removed = capture.take_headers(first).unwrap();
         let (replacement, replacement_guard) = capture.register_request(next).unwrap();
-        assert!(!Arc::ptr_eq(&removed.event_index, &replacement.event_index));
+        assert!(!Arc::ptr_eq(&removed.event, &replacement.event));
 
         drop(replacement_guard);
         drop(guards);
@@ -1224,12 +1267,57 @@ mod tests {
         request.finish();
 
         assert!(headers.get().is_some());
-        assert_eq!(capture.event_snapshot().len(), 5);
+        assert_eq!(capture.event_snapshot(None).len(), 5);
         assert!(matches!(
             &capture.events().get(3).unwrap().event,
             Http3EventData::Frame {
                 frame: Frame::Data(frame)
             } if frame.length == 65 && frame.data.len() == 64 && frame.truncated
         ));
+    }
+
+    #[test]
+    fn fingerprint_inputs_survive_timeline_limits() {
+        for remaining in [0, 1, 4] {
+            let capture = Http3Capture::new();
+            capture.accept_bytes(super::HTTP3_CAPTURE_MAX_BYTES - remaining);
+            let mut control = CaptureParser::control(
+                capture.clone(),
+                Http3EventDirection::ClientToServer,
+                StreamId::try_from(2).unwrap(),
+                Some(capture.settings()),
+            );
+            control.inspect(&[0, 4]);
+            control.inspect(&[0]);
+            assert!(capture.settings().get().is_some());
+
+            let id = StreamId::try_from(0).unwrap();
+            let (headers, _guard) = capture.register_request(id).unwrap();
+            let mut request = CaptureParser::request(capture.clone(), id, headers.clone());
+            request.inspect(&[1, 3]);
+            request.inspect(&[0, 0, 0xd1, 0, 0]);
+            assert!(headers.get().is_some());
+            assert!(request.active.is_none());
+            assert_eq!(capture.events().count(), usize::from(remaining >= 3));
+        }
+    }
+
+    #[test]
+    fn opening_headers_survive_the_last_event_slot_going_to_grease() {
+        let capture = Http3Capture::new();
+        let id = StreamId::try_from(0).unwrap();
+        let (headers, _guard) = capture.register_request(id).unwrap();
+        let mut request = CaptureParser::request(capture.clone(), id, headers.clone());
+        for _ in 1..super::HTTP3_CAPTURE_MAX_EVENTS {
+            request.inspect(&[0x21, 0]);
+        }
+        request.inspect(&[0x21, 0, 1, 3, 0, 0, 0xd1]);
+        assert!(headers.get().is_some());
+        let next = StreamId::try_from(4).unwrap();
+        let (headers, _next_guard) = capture.register_request(next).unwrap();
+        let mut request = CaptureParser::request(capture.clone(), next, headers.clone());
+        request.inspect(&[1, 3, 0, 0, 0xd1]);
+        assert!(headers.get().is_some());
+        assert_eq!(capture.events().count(), super::HTTP3_CAPTURE_MAX_EVENTS);
     }
 }

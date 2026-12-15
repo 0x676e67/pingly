@@ -225,9 +225,9 @@ struct Http2PriorityUpdate {
     value: Box<str>,
 }
 
-/// HTTP/3 tracking information with a per-stream connection timeline.
+/// HTTP/3 analysis for the current request. `connection=reuse` includes the connection history.
 pub struct Http3TrackInfo {
-    /// Fingerprint derived from the client SETTINGS frame.
+    /// Fingerprint derived from client SETTINGS and the opening request HEADERS.
     fingerprint: Http3Fingerprint,
 
     /// Client SETTINGS frame captured from the HTTP/3 control stream.
@@ -899,12 +899,13 @@ fn http2_frame_resets_stream(frame: &Frame) -> bool {
 
 impl Http3TrackInfo {
     /// Builds HTTP/3 analysis only after the client fingerprint inputs have been captured.
-    fn new(capture: Http3RequestCapture) -> Option<Self> {
+    fn new(capture: Http3RequestCapture, include_connection_history: bool) -> Option<Self> {
         let settings_capture = capture.capture.settings();
         let settings = settings_capture.get()?;
         let headers = capture.headers.get()?;
         let fingerprint = Http3Fingerprint::from_frames(settings, headers);
-        let event_snapshot = capture.capture.event_snapshot();
+        let stream_id = (!include_connection_history).then_some(capture.headers.stream_id);
+        let event_snapshot = capture.capture.event_snapshot(stream_id);
 
         Some(Self {
             fingerprint,
@@ -939,7 +940,7 @@ impl Serialize for Http3TrackInfo {
     }
 }
 
-/// Serializes the indexed SETTINGS frame retained in the shared event log.
+/// Serializes the captured SETTINGS frame.
 struct SettingsCaptureView<'a>(&'a SettingsCapture);
 
 impl Serialize for SettingsCaptureView<'_> {
@@ -951,7 +952,7 @@ impl Serialize for SettingsCaptureView<'_> {
     }
 }
 
-/// Serializes the indexed opening request HEADERS frame.
+/// Serializes the opening request HEADERS frame.
 struct HeadersCaptureView<'a>(&'a HeadersCapture);
 
 impl Serialize for HeadersCaptureView<'_> {
@@ -1236,7 +1237,7 @@ fn protocol_track_info(
 
     let http3 = if track.includes_http3() {
         http3_capture.and_then(|capture| {
-            let info = Http3TrackInfo::new(capture);
+            let info = Http3TrackInfo::new(capture, include_connection_history);
             if info.is_none() {
                 tracing::debug!("HTTP/3 SETTINGS or HEADERS capture was not complete");
             }
@@ -1565,6 +1566,43 @@ mod tests {
     }
 
     #[test]
+    fn http3_history_is_opt_in_and_priority_updates_follow_their_request() {
+        let capture = Http3Capture::new();
+        let mut control = CaptureParser::control(
+            capture.clone(),
+            Http3EventDirection::ClientToServer,
+            h3::quic::StreamId::try_from(2).unwrap(),
+            Some(capture.settings()),
+        );
+        control.inspect(&[0, 4, 0]);
+        let mut connection = ConnectionTrack::default();
+        for id in [0u8, 4] {
+            let stream_id = h3::quic::StreamId::try_from(u64::from(id)).unwrap();
+            let (headers, _guard) = capture.register_request(stream_id).unwrap();
+            let mut request = CaptureParser::request(capture.clone(), stream_id, headers.clone());
+            request.inspect(&[1, 3, 0, 0, 0xd1, 0, 1, id]);
+            control.inspect(&[0x80, 0x0f, 0x07, 0x00, 2, id, b'i']);
+            connection.set_http3_capture(capture.clone(), headers);
+        }
+
+        let scoped = protocol_track_info(Track::HTTP3, connection.clone(), false);
+        let scoped = serde_json::to_value(scoped.http3.unwrap()).unwrap();
+        assert_eq!(scoped["events"].as_array().unwrap().len(), 4);
+        assert_eq!(scoped["events"][0]["stream_id"], 2);
+        assert_eq!(scoped["events"][1]["stream_id"], 4);
+        assert_eq!(scoped["events"][2]["stream_id"], 4);
+        assert_eq!(scoped["events"][3]["prioritized_element_id"], 4);
+        assert_eq!(scoped["streams"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["streams"][0]["event_indices"], json!([1, 2, 3]));
+
+        let history = protocol_track_info(Track::All, connection, true);
+        let history = serde_json::to_value(history.http3.unwrap()).unwrap();
+        assert_eq!(history["events"].as_array().unwrap().len(), 7);
+        assert_eq!(history["streams"].as_array().unwrap().len(), 2);
+        assert_eq!(history["streams"][1]["event_indices"], json!([4, 5, 6]));
+    }
+
+    #[test]
     fn http3_event_snapshot_keeps_sparse_storage_indices_dense() {
         let capture = Http3Capture::new();
         let events = capture.events();
@@ -1595,7 +1633,7 @@ mod tests {
             stream_kind: Http3StreamKind::Request,
             event: Http3EventData::Finished,
         });
-        let snapshot = capture.event_snapshot();
+        let snapshot = capture.event_snapshot(None);
         release.wait();
         writer.join().unwrap();
 
