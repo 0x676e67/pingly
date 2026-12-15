@@ -123,7 +123,7 @@ pub(crate) fn log() -> Result<()> {
         .limit(RECENT_LOG_LIMIT);
 
     let mut recent = query.collect_owned()?;
-    let newest_cursor = recent.first().map(EntryOwned::cursor).transpose()?;
+    let newest_cursor = recent.first().map(EntryOwned::cursor);
     recent.reverse();
     for entry in &recent {
         print_log_entry(entry.get("MESSAGE"), entry.get("_PID"));
