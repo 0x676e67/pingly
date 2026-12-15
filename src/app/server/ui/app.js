@@ -1976,7 +1976,9 @@ async function runPriorityProbe(protocol, scenario) {
             state.h2SelectedStreamId = Number(observation.streamId);
         } else if (protocol === "http3" && state.data && isObject(data.http3)) {
             state.data.http3 = data.http3;
-            state.h3SelectedStreamId = String(observation.streamId);
+            if (observation.streamId !== null) {
+                state.h3SelectedStreamId = String(observation.streamId);
+            }
         }
     } catch (error) {
         const message = error instanceof Error ? error.message : "Priority probe failed";
@@ -2215,8 +2217,12 @@ function extractHttp3PriorityObservation(data, path) {
         break;
     }
 
-    if (!matchedStream || !headers) {
-        throw new Error("The matching HTTP/3 HEADERS frame was not captured.");
+    if (!headers) {
+        // The current request's opening HEADERS survive even when the timeline is full.
+        headers = normalizeHeaders(getHttp3Headers(http3));
+        if (priorityHeaderValue(headers, ":path") !== path) {
+            throw new Error("The matching HTTP/3 HEADERS frame was not captured.");
+        }
     }
 
     // HTTP/3 carries the initial priority signal in the protocol-independent Priority field
@@ -2225,7 +2231,7 @@ function extractHttp3PriorityObservation(data, path) {
     return {
         requestContext: priorityRequestContext(headers),
         priorityHeader: priorityHeaderValue(headers, "priority"),
-        streamId: matchedStream.stream_id,
+        streamId: matchedStream?.stream_id ?? null,
     };
 }
 

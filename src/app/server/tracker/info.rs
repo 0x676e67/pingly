@@ -1067,15 +1067,15 @@ fn update_http3_request_summary(stream: &mut Http3StreamInfo, frame: &Http3Frame
         return;
     };
 
-    stream.method.get_or_insert_with(|| {
-        http3_header_text(headers, b":method").unwrap_or_else(|| "Unknown".into())
-    });
-    if stream.path.is_none() {
-        stream.path = http3_header_text(headers, b":path");
+    // The opening HEADERS always sets method. Later HEADERS are trailers, even when
+    // the request omitted Priority. See <https://www.rfc-editor.org/rfc/rfc9110#section-6.5.1>.
+    if stream.method.is_some() {
+        return;
     }
-    if stream.priority.header.is_none() {
-        stream.priority.header = http3_header_text(headers, b"priority");
-    }
+    stream.method =
+        Some(http3_header_text(headers, b":method").unwrap_or_else(|| "Unknown".into()));
+    stream.path = http3_header_text(headers, b":path");
+    stream.priority.header = http3_header_text(headers, b"priority");
 }
 
 fn http3_header_text(headers: &pingly::h3::HeadersFrame, name: &[u8]) -> Option<Box<str>> {
@@ -1563,6 +1563,38 @@ mod tests {
         assert!(value.get("normalized_h3_text").is_none());
         assert!(value.get("normalized_h3_text_hash").is_none());
         assert!(value.get("quic_transport_parameters").is_none());
+    }
+
+    #[test]
+    fn http3_request_priority_comes_only_from_opening_headers() {
+        for priority in [None, Some("u=4")] {
+            let capture = Http3Capture::new();
+            let id = h3::quic::StreamId::try_from(0).unwrap();
+            let (headers, _guard) = capture.register_request(id).unwrap();
+            let mut request = CaptureParser::request(capture.clone(), id, headers);
+            let mut opening = vec![(":method", "GET"), (":path", "/")];
+            if let Some(value) = priority {
+                opening.push(("priority", value));
+            }
+            for fields in [opening.as_slice(), &[("priority", "u=7")]] {
+                let mut block = bytes::BytesMut::new();
+                qpack::encode_stateless(
+                    &mut block,
+                    fields.iter().copied().map(qpack::HeaderField::from),
+                )
+                .unwrap();
+                assert!(block.len() < 64);
+                request.inspect(&[1, block.len() as u8]);
+                request.inspect(&block);
+            }
+
+            let events = capture.events();
+            let streams = summarize_http3_streams(&events, &capture.event_snapshot(None));
+            assert_eq!(streams[0].event_indices, [0, 1]);
+            assert_eq!(streams[0].priority.header.as_deref(), priority);
+            let trailers = serde_json::to_value(events.get(1).unwrap()).unwrap();
+            assert_eq!(trailers["headers"][0]["value"], "u=7");
+        }
     }
 
     #[test]
