@@ -9,3 +9,8 @@ updates:
     directory: "/" # Location of package manifests
     schedule:
       interval: "weekly"
+    groups:
+      quic:
+        patterns:
+          - "h3"
+          - "h3-quinn"
