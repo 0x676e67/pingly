@@ -1166,7 +1166,7 @@ mod quic {
             Ok(close_after_response) => close_after_response,
             Err(_) => {
                 tracing::debug!(%remote_addr, "HTTP/3 request timed out");
-                true
+                close_by_default
             }
         }
     }
@@ -1187,7 +1187,8 @@ mod quic {
             Ok(request) => request,
             Err(error) => {
                 tracing::debug!(%error, %remote_addr, "failed to resolve HTTP/3 request");
-                return true;
+                // h3 also reports connection-level failures to the accept loop.
+                return close_by_default;
             }
         };
         let connection_directive = ConnectionDirective::from_request(&request);
@@ -1584,6 +1585,16 @@ mod tests {
         ))
         .body(())
         .expect("HTTP/3 request should build");
+
+        // Ending a stream before HEADERS must not prevent the POST from using this connection.
+        let (mut incomplete, mut response) = transport_handle.open_bi().await.unwrap();
+        incomplete.finish().unwrap();
+        assert!(matches!(
+            response.read_chunk(1, true).await,
+            Err(quinn::ReadError::Reset(code))
+                if code.into_inner() == h3::error::Code::H3_REQUEST_INCOMPLETE.value()
+        ));
+
         let mut stream = send_request
             .send_request(request)
             .await
