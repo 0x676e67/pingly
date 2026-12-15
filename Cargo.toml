@@ -129,8 +129,8 @@ rustls-pemfile = { version = "2.0", optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 
 ## HTTP/3 over QUIC serving.
-h3 = { version = "0.0.8", optional = true }
-h3-quinn = { version = "0.0.10", optional = true, features = ["tracing"] }
+h3 = { version = "0.0.9", optional = true }
+h3-quinn = { version = "0.0.12", optional = true, features = ["tracing"] }
 quinn = { version = "0.11.11", default-features = false, optional = true, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 quinn-proto = { version = "0.11.16", default-features = false, optional = true, features = ["rustls-aws-lc-rs"] }
 
