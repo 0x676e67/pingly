@@ -19,6 +19,9 @@
 
 ## Manual
 
+Building the Linux server with `--features server` requires Rust 1.100.1 or later for `sdjournal`.
+The library with default features supports Rust 1.96.
+
 ```bash
 $ pingly -h
 TLS and HTTP/1/2/3 fingerprint analysis server
