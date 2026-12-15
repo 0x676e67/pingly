@@ -8,6 +8,7 @@ use rcgen::{
 };
 use rustls_pemfile::Item;
 use tokio_rustls::rustls::{
+    crypto::aws_lc_rs,
     pki_types::{CertificateDer, PrivateKeyDer},
     ServerConfig,
 };
@@ -75,7 +76,9 @@ fn config_from_der(
     cert_chain: Vec<CertificateDer<'static>>,
     key_der: PrivateKeyDer<'static>,
 ) -> io::Result<RustlsConfig> {
-    let mut config = ServerConfig::builder()
+    let mut config = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+        .with_safe_default_protocol_versions()
+        .map_err(io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(cert_chain, key_der)
         .map_err(io::Error::other)?;
@@ -143,6 +146,7 @@ mod tests {
 
     use tokio_rustls::rustls::{
         client::{danger::ServerCertVerifier, WebPkiServerVerifier},
+        crypto::aws_lc_rs,
         pki_types::{ServerName, UnixTime},
         RootCertStore,
     };
@@ -161,9 +165,12 @@ mod tests {
         roots
             .add(certificate.clone())
             .expect("certificate should be a trust anchor");
-        let verifier = WebPkiServerVerifier::builder(Arc::new(roots))
-            .build()
-            .expect("verifier should build");
+        let verifier = WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            aws_lc_rs::default_provider().into(),
+        )
+        .build()
+        .expect("verifier should build");
         let server_name = ServerName::try_from("localhost").expect("valid server name");
 
         verifier
