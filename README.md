@@ -55,6 +55,21 @@ Options:
   -h, --help  Print help
 ```
 
+## Compare two reports
+
+Use Chrome and wreq to request `/api/all` from the same test endpoint and save each response.
+For a connection timeline, request `/api/all?connection=reuse`. Open `/#compare` in Pingly
+and choose one JSON file per side (up to 8 MiB each). Select the matching request stream
+when a report contains multiple requests or the capture may be incomplete.
+
+Compare highlights the first confirmed difference in negotiated TLS version, HTTP version,
+initial client HTTP/2 SETTINGS, pseudo-header order, or selected request header names, in that
+order. Older reports with only `http2.sent_frames` are supported. Missing sections stay
+unavailable. Server SETTINGS provide context only.
+
+Files are read in the browser. Compare keeps only the displayed protocol data and stream IDs
+in memory. It never uploads the reports or adds them to the live JSON view or downloads.
+
 ## HTTP/3 reports
 
 For requests over HTTP/3, `/api/http3` and `/api/all` report the current request's opening
