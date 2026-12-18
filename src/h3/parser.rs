@@ -4,7 +4,7 @@ use bytes::{Buf, BytesMut};
 
 use super::frame::{
     parse_data, parse_headers, parse_priority_update, parse_settings, Frame, FrameType,
-    Http3FrameError, OpaqueFrame, StreamType, StreamTypeName,
+    HeaderField, Http3FrameError, OpaqueFrame, StreamType, StreamTypeName,
 };
 use crate::{quic::varint, tls::HexBytes};
 
@@ -51,6 +51,10 @@ pub enum Http3ParseError {
     /// The first request or response frame was not HEADERS.
     #[error("an HTTP/3 message direction must begin with HEADERS")]
     ExpectedHeaders,
+
+    /// A response has missing, invalid, or misplaced pseudo-header fields.
+    #[error("invalid HTTP/3 response pseudo-headers")]
+    InvalidResponsePseudoHeaders,
 
     /// A server-only unidirectional stream type was opened by the client.
     ///
@@ -397,7 +401,9 @@ impl Http3Parser {
                 }
             };
             self.buffer.advance(frame_len);
-            self.record_frame(&frame);
+            if let Frame::Headers(headers) = &frame {
+                self.record_headers(&headers.headers)?;
+            }
             self.frame_count = self.frame_count.saturating_add(1);
             output.push(frame);
         }
@@ -434,8 +440,9 @@ impl Http3Parser {
     ///
     /// # Errors
     ///
-    /// Returns an error when input remains incomplete, a request has no initial HEADERS frame, a
-    /// control stream has no initial SETTINGS frame, or the client opened a server-only stream.
+    /// Returns an error when input remains incomplete, a request lacks initial HEADERS, a response
+    /// lacks final HEADERS, a control stream lacks SETTINGS, or the client opened a server-only
+    /// stream.
     pub fn finish(&self) -> Result<(), Http3ParseError> {
         if !self.is_idle() {
             return Err(Http3ParseError::IncompleteInput {
@@ -559,35 +566,31 @@ impl Http3Parser {
         }
     }
 
-    fn record_frame(&mut self, frame: &Frame) {
-        let Frame::Headers(headers) = frame else {
-            return;
+    fn record_headers(&mut self, headers: &[HeaderField]) -> Result<(), Http3ParseError> {
+        let mut fields = headers.iter();
+        let next = match (self.kind, self.message_state) {
+            (StreamKind::Response, MessageState::Initial) => {
+                let status = fields
+                    .next()
+                    .filter(|field| field.name.as_ref() == b":status")
+                    .ok_or(Http3ParseError::InvalidResponsePseudoHeaders)?;
+                // HTTP/3 has no protocol upgrade: <https://www.rfc-editor.org/rfc/rfc9114#section-4.5>
+                match status.value.as_ref() {
+                    b"101" => return Err(Http3ParseError::InvalidResponsePseudoHeaders),
+                    [b'1', b'0'..=b'9', b'0'..=b'9'] => MessageState::Initial,
+                    [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9'] => MessageState::Body,
+                    _ => return Err(Http3ParseError::InvalidResponsePseudoHeaders),
+                }
+            }
+            (_, MessageState::Initial) => MessageState::Body,
+            _ => MessageState::Trailers,
         };
-
-        if self.kind == StreamKind::Unidirectional
-            || (self.kind == StreamKind::Response
-                && self.message_state == MessageState::Initial
-                && is_informational_response(headers))
-        {
-            return;
+        if self.kind == StreamKind::Response && fields.any(|field| field.name.starts_with(b":")) {
+            return Err(Http3ParseError::InvalidResponsePseudoHeaders);
         }
-
-        self.message_state = match self.message_state {
-            MessageState::Initial => MessageState::Body,
-            MessageState::Body | MessageState::Trailers => MessageState::Trailers,
-        };
+        self.message_state = next;
+        Ok(())
     }
-}
-
-fn is_informational_response(headers: &super::frame::HeadersFrame) -> bool {
-    headers
-        .headers
-        .iter()
-        .find(|header| header.name.as_ref() == b":status")
-        .is_some_and(|header| {
-            let value = header.value.as_ref();
-            value.len() == 3 && value[0] == b'1' && value[1..].iter().all(u8::is_ascii_digit)
-        })
 }
 
 impl Default for Http3Parser {
@@ -610,8 +613,9 @@ pub fn parse_request_stream(data: &[u8]) -> Result<Vec<Frame>, Http3ParseError> 
 
 /// Parses a complete decrypted HTTP/3 response direction.
 ///
-/// The direction must begin with response HEADERS and may contain DATA, PUSH_PROMISE, and trailing
-/// HEADERS as described by [RFC 9114, Section 4.1](https://www.rfc-editor.org/rfc/rfc9114#section-4.1).
+/// Informational responses may precede one final response. Each response must begin with a
+/// `:status` pseudo-header. Trailers cannot contain pseudo-headers.
+/// See [RFC 9114, Section 4.3](https://www.rfc-editor.org/rfc/rfc9114#section-4.3).
 ///
 /// # Errors
 ///
@@ -796,6 +800,55 @@ mod tests {
             &frames[2],
             Frame::Data(frame) if frame.data.as_bytes() == b"ok!"
         ));
+    }
+
+    #[test]
+    fn response_requires_a_single_leading_status() {
+        let missing = [0x01, 0x02, 0x00, 0x00];
+        let early_hints = [0x01, 0x03, 0x00, 0x00, 0xd8];
+        let duplicate = [0x01, 0x04, 0x00, 0x00, 0xd9, 0xd9];
+        let misplaced = [0x01, 0x04, 0x00, 0x00, 0xc7, 0xd9];
+        for response in [
+            missing.as_slice(),
+            &[&early_hints[..], &missing].concat(),
+            &duplicate,
+            &misplaced,
+        ] {
+            assert_eq!(
+                parse_response_stream(response),
+                Err(Http3ParseError::InvalidResponsePseudoHeaders)
+            );
+        }
+        for status in [b"101", b"600", b"2xx"] {
+            // Literal value with QPACK static name reference 25 (:status).
+            let mut response = vec![0x01, 0x08, 0x00, 0x00, 0x5f, 0x0a, 0x03];
+            response.extend_from_slice(status);
+            assert_eq!(
+                parse_response_stream(&response),
+                Err(Http3ParseError::InvalidResponsePseudoHeaders)
+            );
+        }
+    }
+
+    #[test]
+    fn response_trailers_forbid_pseudo_headers() {
+        let ok = [0x01, 0x03, 0x00, 0x00, 0xd9];
+        let data = [0x00, 0x01, b'x'];
+        let method = [0x01, 0x03, 0x00, 0x00, 0xd1];
+        let etag = [0x01, 0x07, 0x00, 0x00, 0x57, 0x03, b'"', b'a', b'"'];
+        let error = Http3Parser::response()
+            .push(&[ok, ok].concat())
+            .unwrap_err();
+        assert_eq!(error.completed_frames().len(), 1);
+        assert_eq!(
+            error.error(),
+            &Http3ParseError::InvalidResponsePseudoHeaders
+        );
+        assert_eq!(
+            parse_response_stream(&[&ok[..], &data, &method].concat()),
+            Err(Http3ParseError::InvalidResponsePseudoHeaders)
+        );
+        assert!(parse_response_stream(&[&ok[..], &data, &etag].concat()).is_ok());
     }
 
     #[test]
