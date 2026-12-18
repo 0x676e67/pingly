@@ -704,7 +704,7 @@ mod quic {
         Router,
     };
     use bytes::{Buf, Bytes, BytesMut};
-    use h3::error::Code;
+    use h3::error::{Code, StreamError};
     use http_body_util::BodyExt;
     use pingly::{
         h3::{
@@ -1183,9 +1183,24 @@ mod quic {
         S: Service<Request<Body>, Response = Response<Body>, Error = Infallible> + Send + 'static,
         S::Future: Send,
     {
+        let stream_id = resolver.frame_stream.id();
         let (request, mut stream) = match resolver.resolve_request().await {
             Ok(request) => request,
             Err(error) => {
+                // h3 returns the request limit after writing a 431. If even :status exceeds
+                // the peer's limit, the same error carries that smaller limit instead.
+                if matches!(
+                    error,
+                    StreamError::HeaderTooBig { max_size, .. } if max_size == MAX_HEADER_LIST_SIZE as u64
+                ) && capture.is_active()
+                {
+                    if let Some(frame) = http3_headers_frame(
+                        StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        &HeaderMap::new(),
+                    ) {
+                        capture.record_server_frame(stream_id, Http3Frame::Headers(frame));
+                    }
+                }
                 tracing::debug!(%error, %remote_addr, "failed to resolve HTTP/3 request");
                 // h3 also reports connection-level failures to the accept loop.
                 return close_by_default;
@@ -1229,7 +1244,7 @@ mod quic {
             track.set_client_hello_handshake(client_hello);
         }
 
-        if let Some(headers) = capture.take_headers(stream.id()) {
+        if let Some(headers) = capture.take_headers(stream_id) {
             let settings = capture.settings();
 
             // Control and request streams can arrive independently. Wait briefly for the mandatory
@@ -1442,7 +1457,7 @@ mod tests {
         http::{header, Request, StatusCode},
     };
     use bytes::{Buf, Bytes};
-    use quinn_proto::crypto::rustls::QuicClientConfig;
+    use quinn_proto::{coding::Codec, crypto::rustls::QuicClientConfig};
     use rcgen::{CertificateParams, KeyPair, SanType};
     use tokio::time::timeout;
     use tokio_rustls::rustls::{
@@ -1529,6 +1544,37 @@ mod tests {
         (analysis, body.len())
     }
 
+    async fn send_oversized_headers(transport: &quinn::Connection) -> (u64, usize) {
+        // The h3 client refuses to exceed the advertised field section limit.
+        let mut block = Vec::new();
+        let large = "a".repeat(super::MAX_HEADER_LIST_SIZE);
+        let fields = [
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", "/"),
+            ("x-large", large.as_str()),
+        ];
+        qpack::encode_stateless(&mut block, fields.into_iter().map(qpack::HeaderField::from))
+            .unwrap();
+        let mut wire = vec![1];
+        quinn::VarInt::try_from(block.len())
+            .unwrap()
+            .encode(&mut wire);
+        wire.extend_from_slice(&block);
+        let (mut send, mut recv) = transport.open_bi().await.unwrap();
+        send.write_all(&wire).await.unwrap();
+        send.finish().unwrap();
+        let response = recv.read_to_end(1024).await.unwrap();
+        let frames = pingly::h3::parse_response_stream(&response).unwrap();
+        let [pingly::h3::Frame::Headers(headers)] = frames.as_slice() else {
+            panic!("unexpected rejection: {frames:?}");
+        };
+        assert_eq!(&*headers.headers[0].name, b":status");
+        assert_eq!(&*headers.headers[0].value, b"431");
+        (send.id().into(), headers.length)
+    }
+
     async fn run_http3_server_test() {
         let (acceptor, certificate) = test_acceptor();
         let bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
@@ -1582,16 +1628,32 @@ mod tests {
             .is_some_and(|events| !events.is_empty()));
         assert_eq!(analysis["http3"]["streams"][0]["path"], "/api/http3");
 
-        // The first response becomes visible in the next request's connection snapshot.
+        let (rejected_id, rejected_length) = send_oversized_headers(&transport_handle).await;
+        // Both responses become visible in the next request's connection snapshot.
         let (history, _) = get_http3_analysis(
             &mut send_request,
             server_addr.port(),
             "/api/http3?connection=reuse",
         )
         .await;
-        let response = history["http3"]["events"]
-            .as_array()
-            .unwrap()
+        let events = history["http3"]["events"].as_array().unwrap();
+        let rejection = events
+            .iter()
+            .find(|event| {
+                event["stream_id"] == rejected_id
+                    && event["direction"] == "ServerToClient"
+                    && event["frame_type"] == "Headers"
+            })
+            .expect("h3's 431 response should be captured");
+        assert_eq!(rejection["headers"][0]["name"], ":status");
+        assert_eq!(rejection["headers"][0]["value"], "431");
+        assert_eq!(rejection["length"], rejected_length);
+        assert_eq!(
+            history["http3"]["streams"][1]["server_payload_bytes"],
+            rejected_length
+        );
+
+        let response = events
             .iter()
             .filter(|event| {
                 event["stream_id"] == 0

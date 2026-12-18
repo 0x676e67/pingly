@@ -62,10 +62,10 @@ fields in `http3.headers`. Add `?connection=reuse` to include earlier streams on
 Match `http3.current_stream_id` to `http3.streams[].stream_id` even when several requests share
 a path. IDs above JavaScript's safe integer range are decimal strings.
 
-When `http3.capture_truncated` is true, the connection's 1 MiB or 512-event limit has omitted
-data. Stream payload counts are lower bounds, and the current stream can be missing from the
-timeline. A DATA frame's own `truncated` flag only describes its 64-byte preview. Its full
-payload length still counts.
+`http3.capture_truncated` becomes true when a frame declares more than 1 MiB of payload or
+the connection's 1 MiB or 512-event limit causes an omission. Stream payload counts are
+then lower bounds, and the current stream can be missing from the timeline. A DATA frame's
+own `truncated` flag only describes its 64-byte preview. Its full payload length still counts.
 
 ## Deployment
 
