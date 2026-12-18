@@ -148,6 +148,38 @@ test("truncated payload counts are lower bounds and empty captures are unknown",
     assert.equal(ui.http3PayloadSize(99, undefined), "99 B");
 });
 
+test("HTTP/3 distinguishes a cancelled response from a completed one on the same connection", () => {
+    const ui = loadUI();
+    ui.document.createElement = () => ({ append() {}, setAttribute() {}, addEventListener() {} });
+    ui.renderHttp3EventTimeline = () => {};
+    let labels;
+    ui.createTable = (_, rows) => {
+        labels = Array.from(rows, (row) => row.cells.at(-1).textContent);
+    };
+
+    const ended = { client_ended: true, server_ended: true };
+    const cancelled = { direction: "ClientToServer", event_type: "StopSending", error_code: 0x10c };
+    ui.renderHttp3Streams({
+        streams: [
+            { ...ended, stream_id: 0, event_indices: [0, 1] },
+            { ...ended, stream_id: 4, event_indices: [2, 3] },
+            { ...ended, stream_id: 8, event_indices: [4, 5] },
+            { ...ended, stream_id: 12, event_indices: [6, 7], reset: true },
+        ],
+        events: [
+            { direction: "ClientToServer", event_type: "Finished" },
+            cancelled,
+            { direction: "ServerToClient", event_type: "StopSending", error_code: 0x100 },
+            { direction: "ServerToClient", event_type: "Finished" },
+            { direction: "ClientToServer", event_type: "Finished" },
+            { ...cancelled, error_code: 0x10e },
+            { direction: "ClientToServer", event_type: "Reset", error_code: 0x10c },
+            cancelled,
+        ],
+    });
+    assert.deepEqual(labels, ["Cancelled", "Complete", "Stopped", "Reset"]);
+});
+
 test("a probe rejects current headers from a different request", () => {
     const ui = loadUI();
     const data = { http3: { headers: { headers: requestHeaders("/api/all?nonce=old", "u=1") } } };
