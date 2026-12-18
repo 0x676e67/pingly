@@ -9,6 +9,7 @@ const VIEW_META = {
     ws: ["Live connection", "WebSocket debugger"],
     tcp: ["Packet capture", "TCP analysis"],
     proxy: ["Cross-layer latency", "Latency analysis"],
+    compare: ["TLS & HTTP/2", "Compare reports"],
     json: ["Serialized response", "Raw JSON"],
 };
 const VIEW_ORDER = Object.keys(VIEW_META);
@@ -28,6 +29,28 @@ const WEBSOCKET_TRANSPORT_LABELS = {
 };
 const WEBSOCKET_PREPARE_RETRY_STATUS = 409;
 const UNAVAILABLE_LABEL = "Unavailable";
+const COMPARE_FILE_LIMIT = 8 * 1024 * 1024;
+const COMPARE_LIST_LIMIT = 2048;
+const HTTP2_CAPTURE_MAX_FRAMES = 512; // Per direction in tracker/inspector.rs.
+const HTTP2_SETTINGS = new Map([
+    [1, { variant: "HeaderTableSize", name: "HEADER_TABLE_SIZE" }],
+    [2, { variant: "EnablePush", name: "ENABLE_PUSH" }],
+    [3, { variant: "MaxConcurrentStreams", name: "MAX_CONCURRENT_STREAMS" }],
+    [4, { variant: "InitialWindowSize", name: "INITIAL_WINDOW_SIZE" }],
+    [5, { variant: "MaxFrameSize", name: "MAX_FRAME_SIZE" }],
+    [6, { variant: "MaxHeaderListSize", name: "MAX_HEADER_LIST_SIZE" }],
+    [8, { variant: "EnableConnectProtocol", name: "ENABLE_CONNECT_PROTOCOL" }],
+    [9, { variant: "NoRfc7540Priorities", name: "NO_RFC7540_PRIORITIES" }],
+]);
+// Store the canonical names, never slices of legacy "name: value" strings.
+const COMPARE_HEADERS = new Map([
+    ":method", ":scheme", ":authority", ":path", ":protocol",
+    "accept", "accept-encoding", "accept-language", "cache-control", "content-encoding",
+    "content-length", "content-type", "dnt", "if-modified-since", "if-none-match",
+    "pragma", "priority", "range", "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+    "sec-fetch-dest", "sec-fetch-mode", "sec-fetch-site", "sec-fetch-user", "sec-gpc",
+    "te", "upgrade-insecure-requests", "user-agent",
+].map(name => [name, name]));
 const JSON_ROUTE_FEEDBACK_MS = 300;
 const PRIORITY_PROBE_TIMEOUT_MS = 10_000;
 const PRIORITY_PROBE_SETTLE_MS = 250;
@@ -160,6 +183,8 @@ function init() {
     refs.error = document.getElementById("error-state");
     refs.errorMessage = document.getElementById("error-message");
     refs.workspace = document.getElementById("analysis-workspace");
+    refs.summary = document.getElementById("connection-summary");
+    refs.capturedAt = document.getElementById("captured-at");
     refs.status = document.getElementById("capture-status");
     refs.statusLabel = document.getElementById("capture-status-label");
     refs.statusDot = document.getElementById("capture-status-dot");
@@ -199,6 +224,7 @@ function init() {
     refs.websocketMessageCount = document.getElementById("websocket-message-count");
 
     renderJsonRouteOptions();
+    initCompare();
     bindEvents();
     restoreTheme();
     refs.websocketUrl.textContent = websocketUrl();
@@ -211,7 +237,6 @@ function init() {
     activateView(state.activeView, false);
     paintIcons();
     syncSidebarLayout();
-    fetchAnalysis();
 }
 
 function bindEvents() {
@@ -280,6 +305,9 @@ function bindEvents() {
     systemTheme.addEventListener("change", syncSystemTheme);
     desktopLayout.addEventListener("change", syncSidebarLayout);
     window.addEventListener("resize", syncSidebarLayout, { passive: true });
+    window.addEventListener("hashchange", function () {
+        activateView(window.location.hash.slice(1) || "overview", false);
+    });
     window.addEventListener("load", syncSidebarLayout, { once: true });
     window.addEventListener("beforeunload", closeWebSocketForUnload);
 
@@ -415,7 +443,7 @@ function paintIcons() {
 function setStatus(label, mode) {
     refs.statusLabel.textContent = label;
     refs.status.dataset.state = mode || "loading";
-    refs.statusDot.classList.toggle("status-dot-animated", mode !== "error");
+    refs.statusDot.classList.toggle("status-dot-animated", mode !== "error" && mode !== "local");
 }
 
 function showLoading() {
@@ -459,9 +487,11 @@ async function fetchAnalysis() {
         }
 
         const data = await response.json();
-        loadAnalysis(data, requestPath);
+        if (!controller.signal.aborted) {
+            loadAnalysis(data, requestPath);
+        }
     } catch (error) {
-        if (error && error.name === "AbortError") {
+        if (controller.signal.aborted || error?.name === "AbortError") {
             return;
         }
         showError(error);
@@ -504,9 +534,8 @@ function loadAnalysis(data, requestPath) {
         dateStyle: "medium",
         timeStyle: "medium",
     }).format(new Date());
-    document.getElementById("captured-at").textContent = "Captured " + now;
+    refs.capturedAt.textContent = "Captured " + now;
 
-    setStatus("Live", "live");
     activateView(state.activeView, false);
     paintIcons();
 }
@@ -726,6 +755,22 @@ function activateView(view, updateHash) {
     const meta = VIEW_META[view];
     setText("view-eyebrow", meta[0]);
     setText("view-title", meta[1]);
+
+    const local = view === "compare";
+    refs.summary.hidden = local;
+    refs.capturedAt.hidden = local;
+    refs.downloadButton.hidden = local;
+    if (local) {
+        state.controller?.abort();
+        refs.loading.hidden = true;
+        refs.error.hidden = true;
+        refs.workspace.hidden = false;
+        setStatus("Local files", "local");
+    } else if (state.data) {
+        setStatus("Live", "live");
+    } else if (!state.controller || state.controller.signal.aborted) {
+        void fetchAnalysis();
+    }
 
     if (updateHash) {
         window.history.replaceState(null, "", "#" + view);
@@ -2368,6 +2413,464 @@ function getHttp2Streams(http2) {
     return isObject(http2) && Array.isArray(http2.streams)
         ? http2.streams
         : [];
+}
+
+// Keep only values that can safely appear in the comparison. Imported reports
+// never become live analysis data or a source for the JSON viewer and download.
+function projectReport(data) {
+    const tls = data?.tls?.tls_version_negotiated;
+    const http = data?.http_version;
+    const report = {
+        tls: ["TLSv1_0", "TLSv1_1", "TLSv1_2", "TLSv1_3"].includes(tls) ? tls : null,
+        http: ["HTTP/0.9", "HTTP/1.0", "HTTP/1.1", "HTTP/2.0", "HTTP/3.0"].includes(http) ? http : null,
+        settings: null,
+        received: null,
+        streams: new Map(),
+        streamId: null,
+        partial: false,
+    };
+    const h2 = data?.http2;
+    const events = getHttp2Events(h2);
+    const legacy = events.length === 0;
+    const frames = legacy ? getFrames(h2) : events;
+    const usable = frames.length > 0 && frames.every(frame =>
+        isObject(frame) && typeof frame.frame_type === "string" &&
+        (legacy || frame.direction === "ClientToServer" || frame.direction === "ServerToClient")
+    );
+    if ((!report.tls && !report.http && !usable) ||
+        (h2 != null && !isObject(h2)) ||
+        (h2?.events != null && !Array.isArray(h2.events)) ||
+        (legacy && h2?.sent_frames != null && !Array.isArray(h2.sent_frames))) {
+        throw new Error("Invalid Pingly report");
+    }
+    // Uncertain direction invalidates the timeline, not the negotiated versions.
+    if (!usable || (report.http && report.http !== "HTTP/2.0")) {
+        return report;
+    }
+
+    const client = legacy
+        ? frames.filter(frame => frame.direction === undefined || frame.direction === "ClientToServer")
+        : getHttp2ClientFrames(h2);
+    report.received = initialSettings(events.filter(frame => frame.direction === "ServerToClient"));
+    report.settings = initialSettings(client, legacy);
+    if (client.length > HTTP2_CAPTURE_MAX_FRAMES) {
+        report.partial = true;
+        return report;
+    }
+    // The capture budget counts wire frames, including nested CONTINUATIONs.
+    let wireFrames = client.length;
+    for (const frame of client) {
+        if (Array.isArray(frame.continuations)) {
+            wireFrames += frame.continuations.length;
+        }
+        if (frame.frame_type !== "Headers") {
+            continue;
+        }
+        const id = frame.stream_id;
+        if (!Number.isInteger(id) || id < 1 || id > 0x7fffffff || id % 2 === 0 ||
+            !Array.isArray(frame.headers)) {
+            report.partial = true;
+            continue;
+        }
+        if (!frame.headers.some(field => compareFieldName(field, legacy) === ":method")) {
+            // Only treat a block without :method as trailers after seeing the request.
+            if (!report.streams.has(id)) {
+                report.partial = true;
+            }
+            continue;
+        }
+        // A duplicate opening block makes the request ambiguous. Never pick
+        // a later block based on its path or its position in the capture.
+        report.streams.set(id, report.streams.has(id) ? null : requestFieldOrder(frame, legacy));
+    }
+    report.partial ||= wireFrames >= HTTP2_CAPTURE_MAX_FRAMES ||
+        h2.capture_truncated === true || h2.truncated === true;
+    if (!report.partial && report.streams.size === 1) {
+        report.streamId = report.streams.keys().next().value;
+    }
+    return report;
+}
+
+function initialSettings(frames, legacy = false) {
+    for (const frame of frames) {
+        // The initial SETTINGS precedes request traffic (RFC 9113 §3.4).
+        if (frame.frame_type === "Headers" || frame.frame_type === "Data") {
+            return null;
+        }
+        if (frame.frame_type !== "Settings") {
+            continue;
+        }
+        if (frame.truncated || !Array.isArray(frame.settings) ||
+            frame.settings.length > COMPARE_LIST_LIMIT || frame.length !== frame.settings.length * 6) {
+            return null;
+        }
+        // Early sent_frames omitted the connection ID and only recorded non-empty SETTINGS.
+        const implicitId = legacy && frame.stream_id === undefined && frame.length > 0;
+        if (frame.stream_id !== 0 && !implicitId) {
+            return null;
+        }
+        if (frame.ack === undefined || frame.ack === false) {
+            return settingPairs(frame.settings);
+        }
+        if (frame.ack !== true || frame.length !== 0) {
+            return null;
+        }
+    }
+    return null;
+}
+
+function settingPairs(entries) {
+    const settings = [];
+    for (const entry of entries) {
+        // The serialized enum wraps the wire pair in a variant name.
+        const variants = isObject(entry) ? Object.entries(entry) : [];
+        if (variants.length !== 1 || !isObject(variants[0][1])) {
+            return null;
+        }
+        const [variant, { id, value }] = variants[0];
+        const setting = HTTP2_SETTINGS.get(id);
+        const numeric = typeof value === "boolean" && [2, 8, 9].includes(id) ? Number(value) : value;
+        if (variant !== (setting?.variant ?? "Unknown") ||
+            !Number.isInteger(id) || id < 0 || id > 0xffff ||
+            !Number.isInteger(numeric) || numeric < 0 || numeric > 0xffffffff) {
+            return null;
+        }
+        settings.push(id + " = " + numeric + (setting ? " · " + setting.name : ""));
+    }
+    return settings;
+}
+
+function compareFieldName(field, legacy) {
+    if (legacy && typeof field === "string") {
+        // Skip the leading colon of pseudo-headers. Never search inside the value.
+        const end = field.indexOf(": ", 1);
+        return end === -1 ? null : field.slice(0, end);
+    }
+    return typeof field?.name === "string" && field.name ? field.name : null;
+}
+
+function requestFieldOrder(frame, legacy) {
+    const continuations = frame.continuations ?? [];
+    if (frame.truncated || frame.headers.length > COMPARE_LIST_LIMIT || !Array.isArray(continuations)) {
+        return null;
+    }
+    // END_HEADERS belongs on the last frame of the same field block.
+    if (legacy && Array.isArray(frame.flags)) {
+        if (continuations.length || !frame.flags.some(flag => flag === "EndHeaders (0x4)" || flag?.id === 4)) {
+            return null;
+        }
+    } else {
+        for (let i = 0; i <= continuations.length; i++) {
+            const part = i === 0 ? frame : continuations[i - 1];
+            const flags = part?.flags?.raw;
+            if (!Number.isInteger(flags) || flags < 0 || flags > 0xff ||
+                (i > 0 && part.frame_type !== undefined && part.frame_type !== "Continuation") ||
+                part.stream_id !== frame.stream_id || part.truncated ||
+                Boolean(flags & 0x04) !== (i === continuations.length)) {
+                return null;
+            }
+        }
+    }
+    const pseudo = [];
+    const headers = [];
+    for (const field of frame.headers) {
+        const fieldName = compareFieldName(field, legacy);
+        if (fieldName === null || fieldName === ":status") {
+            return null;
+        }
+        const name = COMPARE_HEADERS.get(fieldName);
+        if (name?.startsWith(":")) {
+            pseudo.push(name);
+        } else if (name) {
+            headers.push(name);
+        }
+    }
+    return { pseudo, headers };
+}
+
+// null means the section is unavailable. An absent position in a complete
+// list is undefined and can establish a difference in length.
+function orderedGroup(title, left, right) {
+    const count = Math.max(left?.length ?? 0, right?.length ?? 0);
+    const rows = [];
+    for (let i = 0; i < count; i++) {
+        rows.push({
+            position: "#" + (i + 1),
+            left: left == null ? null : left[i],
+            right: right == null ? null : right[i],
+        });
+    }
+    if (!count) {
+        rows.push({ position: "—", left: left ? "Empty" : null, right: right ? "Empty" : null });
+    }
+    return { title, rows, ordered: true };
+}
+
+function compareReports(left, right) {
+    const a = left.streams.get(left.streamId);
+    const b = right.streams.get(right.streamId);
+    const groups = [
+        {
+            title: "Negotiation",
+            rows: [
+                { position: "Negotiated TLS", left: left.tls, right: right.tls },
+                { position: "HTTP version", left: left.http, right: right.http },
+            ],
+        },
+        orderedGroup("HTTP/2 SETTINGS", left.settings, right.settings),
+        orderedGroup("Pseudo-headers", a?.pseudo, b?.pseudo),
+        orderedGroup("Request headers", a?.headers, b?.headers),
+    ];
+    let first = null;
+    let incomplete = left.partial || right.partial;
+    for (const group of groups) {
+        for (const row of group.rows) {
+            if (row.left === null || row.right === null) {
+                incomplete = true;
+            } else if (row.left !== row.right) {
+                row.different = true;
+                first ??= {
+                    label: group.ordered ? group.title + " " + row.position : row.position,
+                    direction: group.ordered ? "Client → server" : "Connection",
+                    left: row.left,
+                    right: row.right,
+                };
+            }
+        }
+    }
+    return { first, incomplete, groups };
+}
+
+async function readCompareFile(file) {
+    if (file.size > COMPARE_FILE_LIMIT) {
+        return { error: "Choose a JSON file up to 8 MiB." };
+    }
+    let text;
+    try {
+        text = await file.text();
+    } catch {
+        return { error: "Could not read this file. Choose it again." };
+    }
+    try {
+        return { report: projectReport(JSON.parse(text)) };
+    } catch (error) {
+        // Parse errors can include excerpts of the file.
+        return { error: error instanceof SyntaxError
+            ? "Invalid JSON. Choose a complete report."
+            : "Choose a Pingly /api/all report." };
+    }
+}
+
+function initCompare() {
+    const clear = document.getElementById("compare-clear");
+    const summary = document.getElementById("compare-summary");
+    const results = document.getElementById("compare-results");
+    const sources = ["Chrome", "wreq"].map(name => createCompareSource(name, update));
+    setText("compare-allowed-names", [...COMPARE_HEADERS.keys()].join(", "));
+
+    function update() {
+        clear.disabled = sources.every(source => !source.result);
+        summary.replaceChildren();
+        results.replaceChildren();
+        const [left, right] = sources.map(source => source.result?.report);
+        if (left && right) {
+            renderComparison(summary, results, left, right);
+        }
+    }
+
+    clear.addEventListener("click", function () {
+        sources.forEach(source => source.reset());
+        update();
+        document.querySelector("#compare-sources button").focus();
+    });
+}
+
+function createCompareSource(name, onChange) {
+    const card = document.getElementById("compare-source").content.firstElementChild.cloneNode(true);
+    const input = card.querySelector("input");
+    const button = card.querySelector("button");
+    const status = card.querySelector("p");
+    const select = card.querySelector("select");
+    const source = { result: null, reset };
+
+    card.querySelector("h2").textContent = name;
+    input.setAttribute("aria-label", name + " file");
+    select.setAttribute("aria-label", name + " request stream");
+    button.addEventListener("click", () => input.click());
+    input.addEventListener("change", function () {
+        const file = input.files[0];
+        input.value = "";
+        if (file) {
+            void load(file);
+        }
+    });
+    card.addEventListener("dragover", function (event) {
+        event.preventDefault();
+        card.classList.add("dragging");
+    });
+    card.addEventListener("dragleave", () => card.classList.remove("dragging"));
+    card.addEventListener("drop", function (event) {
+        event.preventDefault();
+        card.classList.remove("dragging");
+        void load(event.dataTransfer.files.length === 1 ? event.dataTransfer.files[0] : null);
+    });
+    select.addEventListener("change", function () {
+        source.result.report.streamId = select.value ? Number(select.value) : null;
+        onChange();
+    });
+
+    function reset() {
+        source.result = null;
+        card.dataset.state = "empty";
+        select.hidden = true;
+        select.replaceChildren();
+        button.querySelector("span").textContent = "Choose JSON";
+        button.setAttribute("aria-label", "Choose " + name + " JSON");
+        status.textContent = "Drop one JSON file here · Up to 8 MiB";
+    }
+
+    async function load(file) {
+        reset();
+        const pending = {};
+        source.result = pending;
+        status.textContent = "Reading report…";
+        onChange();
+        const result = file ? await readCompareFile(file) : { error: "Drop one report at a time." };
+        if (source.result !== pending) {
+            return; // Replaced or cleared while the file was being read.
+        }
+        source.result = result;
+        if (result.error) {
+            card.dataset.state = "error";
+            status.textContent = result.error;
+            return;
+        }
+
+        const report = result.report;
+        card.dataset.state = "ready";
+        button.querySelector("span").textContent = "Replace";
+        button.setAttribute("aria-label", "Replace " + name + " JSON");
+        const parts = [report.tls, report.http].filter(Boolean);
+        if (report.streams.size && report.streamId === null) {
+            parts.push(report.streams.size === 1
+                ? "1 visible request stream"
+                : report.streams.size + " request streams");
+            select.append(new Option("Choose request stream", ""));
+            for (const [id, request] of report.streams) {
+                select.append(new Option("Stream " + id + (request ? "" : " (incomplete)"), id));
+            }
+            select.hidden = false;
+        } else if (report.streamId !== null) {
+            const complete = report.streams.get(report.streamId);
+            parts.push("Stream " + report.streamId + (complete ? "" : " (incomplete)"));
+        } else {
+            parts.push("No HTTP/2 request stream");
+        }
+        if (report.partial) {
+            parts.push("Capture may be incomplete");
+        }
+        status.textContent = parts.join(" · ");
+        onChange();
+    }
+
+    reset();
+    document.getElementById("compare-sources").append(card);
+    return source;
+}
+
+function renderComparison(summary, results, left, right) {
+    const { first, incomplete, groups } = compareReports(left, right);
+    const banner = create("div", "compare-banner");
+    const message = create("div");
+    banner.append(message);
+    if (first) {
+        banner.dataset.state = "different";
+        message.append(
+            create("p", "page-pretitle", "First confirmed difference · " + first.direction),
+            create("h2", "", first.label)
+        );
+        const jump = create("button", "btn btn-sm btn-outline-secondary", "Show row");
+        jump.type = "button";
+        jump.addEventListener("click", function () {
+            const row = results.querySelector(".compare-different");
+            row.tabIndex = -1;
+            row.focus({ preventScroll: true });
+            row.scrollIntoView({ block: "center" });
+        });
+        for (const [name, value] of [["Chrome", first.left], ["wreq", first.right]]) {
+            const side = create("div");
+            const code = create("code");
+            code.append(compareValue(value));
+            side.append(create("strong", "small", name), code);
+            banner.append(side);
+        }
+        banner.append(jump);
+    } else {
+        banner.dataset.state = incomplete ? "incomplete" : "same";
+        message.append(create("h2", "", incomplete ? "No confirmed difference" : "All compared fields match"));
+    }
+    if (incomplete) {
+        const needsStream = [left, right].some(side => side.streams.size && side.streamId === null);
+        message.append(create("p", "small", needsStream
+            ? "Choose the matching request streams to compare headers."
+            : "Incomplete comparison. Some data is missing or may be truncated."));
+    }
+    summary.append(banner);
+
+    for (const group of groups) {
+        const direction = group.ordered ? "Client → server" : "Connection";
+        const count = group.rows.filter(row => row.different).length;
+        const missing = group.rows.some(row => row.left === null || row.right === null);
+        const label = count ? count + (count === 1 ? " difference" : " differences") :
+            missing ? UNAVAILABLE_LABEL : "Same";
+        const section = createSection(direction, group.title, label);
+        section.append(compareTable(group));
+        results.append(section);
+    }
+
+    if (left.received || right.received) {
+        const received = create("details", "compare-received");
+        received.append(
+            create("summary", "", "Server → client · HTTP/2 SETTINGS (context only)"),
+            compareTable(orderedGroup("Received HTTP/2 SETTINGS", left.received, right.received))
+        );
+        results.append(received);
+    }
+}
+
+function compareValue(value) {
+    if (value === null) {
+        return UNAVAILABLE_LABEL;
+    }
+    if (!value?.includes("_")) {
+        return value ?? "—";
+    }
+    // Allow long setting names to wrap at underscores without changing copied text.
+    const fragment = document.createDocumentFragment();
+    const [start, ...parts] = value.split("_");
+    fragment.append(start);
+    for (const part of parts) {
+        fragment.append("_", create("wbr"), part);
+    }
+    return fragment;
+}
+
+function compareTable(group) {
+    const body = group.rows.map(row => ({
+        className: row.different ? "compare-different" : "",
+        cells: [row.position + (row.different ? " ≠" : ""), compareValue(row.left), compareValue(row.right)],
+    }));
+    const table = createTable(
+        [group.ordered ? "Order" : "Field", "Chrome", "wreq"],
+        body,
+        ["", "font-monospace", "font-monospace"]
+    );
+    table.querySelector("table").setAttribute("aria-label", group.title);
+    table.classList.add("compare-table");
+    if (!group.ordered) {
+        table.classList.add("compare-connection");
+    }
+    return table;
 }
 
 function renderTcp(tcp) {
