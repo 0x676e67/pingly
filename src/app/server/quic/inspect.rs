@@ -746,6 +746,7 @@ where
                 let stream_id = RecvStream::recv_id(&stream);
                 Poll::Ready(Ok(InspectedRecvStream {
                     inner: stream,
+                    read: ReadState::Idle,
                     capture: CaptureParser::control(
                         self.capture.clone(),
                         Http3EventDirection::ClientToServer,
@@ -1049,6 +1050,7 @@ impl<B: Buf> InspectedBidiStream<B> {
             },
             recv: InspectedRecvStream {
                 inner: recv,
+                read: ReadState::Idle,
                 capture: recv_capture,
                 _request_capture: request_capture,
             },
@@ -1137,16 +1139,44 @@ where
     }
 }
 
+/// While a read owns the Quinn stream, h3-quinn defers a stop until that read completes.
+enum ReadState {
+    Idle,
+    Pending,
+    StopPending(u64),
+}
+
 /// Receive half that observes decrypted H3 bytes before forwarding them.
 pub(super) struct InspectedRecvStream {
     /// Underlying Quinn receive stream.
     inner: h3_quinn::RecvStream,
+
+    read: ReadState,
 
     /// Incremental parser assigned before the stream was split.
     capture: CaptureParser,
 
     /// Removes an unfinished request capture when this stream is dropped.
     _request_capture: Option<RequestCaptureGuard>,
+}
+
+impl InspectedRecvStream {
+    fn record_stop(&mut self, error_code: u64) {
+        self.capture.terminate_with_direction(
+            Http3EventDirection::ServerToClient,
+            Http3EventData::StopSending { error_code },
+        );
+    }
+}
+
+impl Drop for InspectedRecvStream {
+    fn drop(&mut self) {
+        if let ReadState::StopPending(_) = self.read {
+            // The pending read was cancelled. Quinn drops the unread stream with code zero
+            // before h3-quinn can apply the requested code.
+            self.record_stop(0);
+        }
+    }
 }
 
 impl RecvStream for InspectedRecvStream {
@@ -1156,15 +1186,24 @@ impl RecvStream for InspectedRecvStream {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        poll_inspected_data(&mut self.inner, &mut self.capture, cx)
+        let result = poll_inspected_data(&mut self.inner, &mut self.capture, cx);
+        if result.is_ready() {
+            if let ReadState::StopPending(code) = self.read {
+                self.record_stop(code);
+            }
+            self.read = ReadState::Idle;
+        } else if matches!(self.read, ReadState::Idle) {
+            self.read = ReadState::Pending;
+        }
+        result
     }
 
     fn stop_sending(&mut self, error_code: u64) {
-        self.capture.terminate_with_direction(
-            Http3EventDirection::ServerToClient,
-            Http3EventData::StopSending { error_code },
-        );
         RecvStream::stop_sending(&mut self.inner, error_code);
+        match self.read {
+            ReadState::Idle => self.record_stop(error_code),
+            _ => self.read = ReadState::StopPending(error_code),
+        }
     }
 
     fn recv_id(&self) -> StreamId {
