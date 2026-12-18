@@ -117,6 +117,7 @@ const state = {
     priorityProbeRunning: new Set(),
     h2SelectedStreamId: null,
     h3SelectedStreamId: null,
+    h3ProbeTimeline: null,
     proxyAnalysis: null,
     proxyError: "",
     proxyProgress: 0,
@@ -480,6 +481,8 @@ function loadAnalysis(data, requestPath) {
     resetProxyProbe();
     recordCurrentPriorityProbes(data, requestPath);
     state.h2SelectedStreamId = null;
+    state.h3SelectedStreamId = data.http3?.current_stream_id?.toString() ?? null;
+    state.h3ProbeTimeline = null;
     state.data = data;
     refs.loading.hidden = true;
     refs.error.hidden = true;
@@ -1491,7 +1494,7 @@ function renderHttp3(http3, tls) {
     const settings = getHttp3Settings(http3);
     const headers = getHttp3Headers(http3);
     const transportParameters = getHttp3TransportParameters(tls);
-    const streamSection = renderHttp3Streams(http3);
+    const streamSection = renderHttp3Streams(state.h3ProbeTimeline ?? http3);
     const fingerprint = createFingerprintSection("HTTP/3 fingerprint", [
         fingerprintItem(
             "HTTP/3",
@@ -1553,10 +1556,18 @@ function renderHttp3Streams(http3) {
     const events = getHttp3Events(http3);
     const streams = getHttp3Streams(http3);
     const section = createSection(
-        "QUIC timeline",
+        state.h3ProbeTimeline ? "Latest priority probe" : "QUIC timeline",
         "Request streams",
         events.length + " captured events"
     );
+
+    if (http3.capture_truncated) {
+        section.append(create(
+            "p",
+            "bg-warning-lt text-warning rounded-2 p-3 mb-3",
+            "Capture limit reached. Some events are missing. Byte counts are lower bounds."
+        ));
+    }
 
     if (streams.length === 0) {
         section.append(createEmptyState("No HTTP/3 request streams were captured", "git-branch"));
@@ -1585,7 +1596,7 @@ function renderHttp3Streams(http3) {
         button.setAttribute("aria-pressed", String(active));
         button.addEventListener("click", function () {
             state.h3SelectedStreamId = streamId;
-            renderHttp3(http3, state.data && state.data.tls);
+            renderHttp3(state.data.http3, state.data.tls);
             paintIcons();
         });
 
@@ -1596,8 +1607,8 @@ function renderHttp3Streams(http3) {
                 createHttp2RequestTarget(stream),
                 monoPriorityValue(http3DeclaredPriority(stream.priority)),
                 String(Array.isArray(stream.event_indices) ? stream.event_indices.length : 0),
-                formatByteSize(valueOr(stream.client_payload_bytes, 0)) + " / " +
-                    formatByteSize(valueOr(stream.server_payload_bytes, 0)),
+                http3PayloadSize(stream.client_payload_bytes, http3.capture_truncated) + " / " +
+                    http3PayloadSize(stream.server_payload_bytes, http3.capture_truncated),
                 createHttpStreamState(stream),
             ],
         };
@@ -1627,6 +1638,13 @@ function renderHttp3Streams(http3) {
     const eventIndices = Array.isArray(selected.event_indices) ? selected.event_indices : [];
     section.append(renderHttp3EventTimeline(events, eventIndices));
     return section;
+}
+
+function http3PayloadSize(bytes, truncated) {
+    if (truncated) {
+        return bytes > 0 ? "≥" + bytes + " B" : "Unknown";
+    }
+    return formatByteSize(valueOr(bytes, 0));
 }
 
 function http3DeclaredPriority(priority) {
@@ -1975,7 +1993,7 @@ async function runPriorityProbe(protocol, scenario) {
             state.data.http2 = data.http2;
             state.h2SelectedStreamId = Number(observation.streamId);
         } else if (protocol === "http3" && state.data && isObject(data.http3)) {
-            state.data.http3 = data.http3;
+            state.h3ProbeTimeline = data.http3;
             if (observation.streamId !== null) {
                 state.h3SelectedStreamId = String(observation.streamId);
             }
@@ -2191,20 +2209,27 @@ function extractHttp2PriorityObservation(data, path) {
 
 function extractHttp3PriorityObservation(data, path) {
     const http3 = data.http3;
-    const events = getHttp3Events(http3);
+    const currentId = http3?.current_stream_id ?? null;
     const streams = getHttp3Streams(http3);
+    let headers = normalizeHeaders(getHttp3Headers(http3));
     let matchedStream;
-    let headers;
 
-    for (let index = streams.length - 1; index >= 0; index -= 1) {
-        const stream = streams[index];
-        if (stream.path !== path) {
-            continue;
+    // Reused connections can contain several requests with the same path.
+    if (currentId !== null) {
+        matchedStream = streams.find(function (stream) {
+            return String(stream.stream_id) === String(currentId) && stream.path === path;
+        });
+    } else if (headers.length === 0) {
+        // Older timeline-only reports can identify a request only when the path is unique.
+        const matches = streams.filter((stream) => stream.path === path);
+        if (matches.length === 1) {
+            matchedStream = matches[0];
         }
+    }
 
-        matchedStream = stream;
-        const eventIndices = Array.isArray(stream.event_indices) ? stream.event_indices : [];
-        for (const eventIndex of eventIndices) {
+    if (headers.length === 0 && Array.isArray(matchedStream?.event_indices)) {
+        const events = getHttp3Events(http3);
+        for (const eventIndex of matchedStream.event_indices) {
             const event = events[eventIndex];
             if (isObject(event)
                 && event.direction === "ClientToServer"
@@ -2214,15 +2239,10 @@ function extractHttp3PriorityObservation(data, path) {
                 break;
             }
         }
-        break;
     }
 
-    if (!headers) {
-        // The current request's opening HEADERS survive even when the timeline is full.
-        headers = normalizeHeaders(getHttp3Headers(http3));
-        if (priorityHeaderValue(headers, ":path") !== path) {
-            throw new Error("The matching HTTP/3 HEADERS frame was not captured.");
-        }
+    if (priorityHeaderValue(headers, ":path") !== path) {
+        throw new Error("The matching HTTP/3 HEADERS frame was not captured.");
     }
 
     // HTTP/3 carries the initial priority signal in the protocol-independent Priority field
@@ -2230,7 +2250,10 @@ function extractHttp3PriorityObservation(data, path) {
     // <https://www.rfc-editor.org/rfc/rfc9218.html#section-5>
     return {
         requestContext: priorityRequestContext(headers),
-        priorityHeader: priorityHeaderValue(headers, "priority"),
+        priorityHeader: headers
+            .filter((header) => String(header.name).toLowerCase() === "priority")
+            .map((header) => header.value)
+            .join(", "),
         streamId: matchedStream?.stream_id ?? null,
     };
 }

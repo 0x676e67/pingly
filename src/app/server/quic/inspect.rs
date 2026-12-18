@@ -6,7 +6,7 @@
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, MutexGuard, OnceLock,
     },
     task::{Context, Poll},
@@ -148,21 +148,37 @@ impl CapturedEvent {
 }
 
 /// Shared bounds for the connection timeline.
+#[derive(Default)]
 struct Http3CaptureBudget {
     /// Decrypted HTTP/3 bytes admitted to the timeline.
     bytes: AtomicUsize,
 
     /// Events admitted to the connection timeline.
     events: AtomicUsize,
+
+    /// Set on the first omission, not when a frame exactly fills the budget.
+    truncated: AtomicBool,
 }
 
 impl Http3CaptureBudget {
     fn accept_bytes(&self, requested: usize) -> usize {
-        reserve_bounded(&self.bytes, requested, HTTP3_CAPTURE_MAX_BYTES)
+        let accepted = if self.events.load(Ordering::Relaxed) < HTTP3_CAPTURE_MAX_EVENTS {
+            reserve_bounded(&self.bytes, requested, HTTP3_CAPTURE_MAX_BYTES)
+        } else {
+            0
+        };
+        if accepted < requested {
+            self.truncated.store(true, Ordering::Relaxed);
+        }
+        accepted
     }
 
     fn admit_event(&self) -> bool {
-        reserve_bounded(&self.events, 1, HTTP3_CAPTURE_MAX_EVENTS) == 1
+        if reserve_bounded(&self.events, 1, HTTP3_CAPTURE_MAX_EVENTS) == 1 {
+            return true;
+        }
+        self.truncated.store(true, Ordering::Relaxed);
+        false
     }
 }
 
@@ -321,10 +337,7 @@ impl Http3Capture {
             inner: Arc::new(Http3CaptureInner {
                 events: events.clone(),
                 started_at: Instant::now(),
-                budget: Http3CaptureBudget {
-                    bytes: AtomicUsize::new(0),
-                    events: AtomicUsize::new(0),
-                },
+                budget: Http3CaptureBudget::default(),
             }),
             settings: SettingsCapture::new(events),
             requests: Arc::new(Mutex::new(HashMap::new())),
@@ -354,10 +367,10 @@ impl Http3Capture {
             .collect()
     }
 
-    /// Returns whether the connection budget can still retain frame data.
-    pub(super) fn is_active(&self) -> bool {
-        self.inner.budget.bytes.load(Ordering::Relaxed) < HTTP3_CAPTURE_MAX_BYTES
-            && self.inner.budget.events.load(Ordering::Relaxed) < HTTP3_CAPTURE_MAX_EVENTS
+    /// Keep inspecting until the first omitted byte or event. FIN can still be recorded
+    /// after the byte limit, as long as there are event slots left.
+    pub(in crate::server) fn is_active(&self) -> bool {
+        !self.inner.budget.truncated.load(Ordering::Relaxed)
     }
 
     /// Records a response frame after its complete write to QUIC.
@@ -1222,7 +1235,10 @@ fn reserve_bounded(counter: &AtomicUsize, requested: usize, limit: usize) -> usi
     }
 }
 
-fn serialize_quic_varint<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
+pub(in crate::server) fn serialize_quic_varint<S>(
+    value: &u64,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
 where
     S: Serializer,
 {
@@ -1335,6 +1351,40 @@ mod tests {
                 frame: Frame::Data(frame)
             } if frame.length == 65 && frame.data.len() == 64 && frame.truncated
         ));
+        assert!(
+            capture.is_active(),
+            "a DATA preview still counts the full frame"
+        );
+    }
+
+    #[test]
+    fn response_capture_marks_only_omitted_frames_as_truncated() {
+        let id = StreamId::try_from(0).unwrap();
+        let grease = || Frame::Opaque(response_grease(&[0x21, 2, 1, 2]).unwrap());
+        for remaining in [0, 1, 2] {
+            let capture = Http3Capture::new();
+            capture.accept_bytes(super::HTTP3_CAPTURE_MAX_BYTES - remaining);
+            assert!(capture.is_active());
+            capture.record_server_frame(id, grease());
+            assert_eq!(capture.is_active(), remaining == 2);
+            assert_eq!(capture.events().count(), usize::from(remaining == 2));
+        }
+    }
+
+    #[test]
+    fn the_last_event_slot_does_not_itself_mean_truncation() {
+        let capture = Http3Capture::new();
+        let id = StreamId::try_from(0).unwrap();
+        let (headers, _guard) = capture.register_request(id).unwrap();
+        let mut request = CaptureParser::request(capture.clone(), id, headers);
+        request.inspect(&[1, 3, 0, 0, 0xd1]);
+        for _ in 1..super::HTTP3_CAPTURE_MAX_EVENTS {
+            request.inspect(&[0, 0]);
+        }
+        assert!(capture.is_active());
+        request.finish();
+        assert!(!capture.is_active());
+        assert_eq!(capture.events().count(), super::HTTP3_CAPTURE_MAX_EVENTS);
     }
 
     #[test]
@@ -1359,6 +1409,7 @@ mod tests {
             request.inspect(&[0, 0, 0xd1, 0, 0]);
             assert!(headers.get().is_some());
             assert!(request.active.is_none());
+            assert!(!capture.is_active());
             assert_eq!(capture.events().count(), usize::from(remaining >= 3));
         }
     }

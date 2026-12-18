@@ -31,8 +31,8 @@ use super::inspector::{
     Http2FrameEvent,
 };
 use crate::server::quic::inspect::{
-    HeadersCapture, Http3Capture, Http3EventCapture, Http3EventData, Http3EventDirection,
-    Http3StreamEvent, Http3StreamKind, SettingsCapture,
+    serialize_quic_varint, HeadersCapture, Http3Capture, Http3EventCapture, Http3EventData,
+    Http3EventDirection, Http3StreamEvent, Http3StreamKind, SettingsCapture,
 };
 #[cfg(target_os = "linux")]
 use crate::tcp::{CapturedPacket, TcpAnalysis};
@@ -241,14 +241,19 @@ pub struct Http3TrackInfo {
 
     /// Initialized event slots visible when response analysis began.
     event_snapshot: Box<[usize]>,
+
+    /// Connection limits omitted data from this timeline. Payload counts are lower bounds.
+    capture_truncated: bool,
 }
+
+#[derive(Serialize)]
+struct Http3StreamId(#[serde(serialize_with = "serialize_quic_varint")] u64);
 
 /// Delayed summary of one HTTP/3 request stream.
 #[derive(Serialize)]
 struct Http3StreamInfo {
     /// QUIC request-stream identifier scoped to this connection.
-    #[serde(serialize_with = "serialize_quic_varint")]
-    stream_id: u64,
+    stream_id: Http3StreamId,
 
     /// Request method decoded from the opening client HEADERS frame.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -284,7 +289,7 @@ struct Http3StreamInfo {
 impl Http3StreamInfo {
     fn new(stream_id: u64) -> Self {
         Self {
-            stream_id,
+            stream_id: Http3StreamId(stream_id),
             method: None,
             path: None,
             priority: Http3PriorityInfo::default(),
@@ -913,6 +918,7 @@ impl Http3TrackInfo {
             headers: capture.headers,
             events: capture.capture.events(),
             event_snapshot,
+            capture_truncated: !capture.capture.is_active(),
         })
     }
 }
@@ -923,11 +929,13 @@ impl Serialize for Http3TrackInfo {
         S: Serializer,
     {
         let streams = summarize_http3_streams(&self.events, &self.event_snapshot);
-        let mut state = serializer.serialize_struct("Http3TrackInfo", 6)?;
+        let mut state = serializer.serialize_struct("Http3TrackInfo", 8)?;
         state.serialize_field("h3_text", &self.fingerprint.h3_text)?;
         state.serialize_field("h3_text_hash", &self.fingerprint.h3_text_hash)?;
         state.serialize_field("settings", &SettingsCaptureView(&self.settings))?;
         state.serialize_field("headers", &HeadersCaptureView(&self.headers))?;
+        state.serialize_field("current_stream_id", &Http3StreamId(self.headers.stream_id))?;
+        state.serialize_field("capture_truncated", &self.capture_truncated)?;
         state.serialize_field(
             "events",
             &Http3EventSequence {
@@ -1075,7 +1083,23 @@ fn update_http3_request_summary(stream: &mut Http3StreamInfo, frame: &Http3Frame
     stream.method =
         Some(http3_header_text(headers, b":method").unwrap_or_else(|| "Unknown".into()));
     stream.path = http3_header_text(headers, b":path");
-    stream.priority.header = http3_header_text(headers, b"priority");
+    stream.priority.header = http3_priority_header(headers);
+}
+
+// Priority is a dictionary. Combine its lines in received order within this field section.
+// <https://www.rfc-editor.org/rfc/rfc9651.html#section-4.2>
+fn http3_priority_header(headers: &pingly::h3::HeadersFrame) -> Option<Box<str>> {
+    let mut lines = headers
+        .headers
+        .iter()
+        .filter(|field| field.name.as_ref() == b"priority")
+        .map(|field| String::from_utf8_lossy(&field.value));
+    let mut value = lines.next()?.into_owned();
+    for line in lines {
+        value.push_str(", ");
+        value.push_str(&line);
+    }
+    Some(value.into_boxed_str())
 }
 
 fn http3_header_text(headers: &pingly::h3::HeadersFrame, name: &[u8]) -> Option<Box<str>> {
@@ -1420,19 +1444,6 @@ where
     serializer.serialize_str(method.as_str())
 }
 
-fn serialize_quic_varint<S>(value: &u64, serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
-    const JSON_SAFE_INTEGER_MAX: u64 = (1 << 53) - 1;
-
-    if *value <= JSON_SAFE_INTEGER_MAX {
-        serializer.serialize_u64(*value)
-    } else {
-        serializer.collect_str(value)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -1545,6 +1556,8 @@ mod tests {
             "QpackMaxTableCapacity"
         );
         assert_eq!(value["headers"]["headers"][1]["name"], ":path");
+        assert_eq!(value["current_stream_id"], 0);
+        assert_eq!(value["capture_truncated"], false);
         assert_eq!(value["streams"][0]["stream_id"], 0);
         assert_eq!(value["streams"][0]["path"], "/api/http3");
         assert!(value["events"]
@@ -1567,13 +1580,17 @@ mod tests {
 
     #[test]
     fn http3_request_priority_comes_only_from_opening_headers() {
-        for priority in [None, Some("u=4")] {
+        for (lines, expected) in [
+            (&[][..], None),
+            (&["u=4"][..], Some("u=4")),
+            (&["u=2", "i"][..], Some("u=2, i")),
+        ] {
             let capture = Http3Capture::new();
             let id = h3::quic::StreamId::try_from(0).unwrap();
             let (headers, _guard) = capture.register_request(id).unwrap();
             let mut request = CaptureParser::request(capture.clone(), id, headers);
             let mut opening = vec![(":method", "GET"), (":path", "/")];
-            if let Some(value) = priority {
+            for &value in lines {
                 opening.push(("priority", value));
             }
             for fields in [opening.as_slice(), &[("priority", "u=7")]] {
@@ -1591,7 +1608,7 @@ mod tests {
             let events = capture.events();
             let streams = summarize_http3_streams(&events, &capture.event_snapshot(None));
             assert_eq!(streams[0].event_indices, [0, 1]);
-            assert_eq!(streams[0].priority.header.as_deref(), priority);
+            assert_eq!(streams[0].priority.header.as_deref(), expected);
             let trailers = serde_json::to_value(events.get(1).unwrap()).unwrap();
             assert_eq!(trailers["headers"][0]["value"], "u=7");
         }
@@ -1619,6 +1636,7 @@ mod tests {
 
         let scoped = protocol_track_info(Track::HTTP3, connection.clone(), false);
         let scoped = serde_json::to_value(scoped.http3.unwrap()).unwrap();
+        assert_eq!(scoped["current_stream_id"], 4);
         assert_eq!(scoped["events"].as_array().unwrap().len(), 4);
         assert_eq!(scoped["events"][0]["stream_id"], 2);
         assert_eq!(scoped["events"][1]["stream_id"], 4);
@@ -1629,9 +1647,41 @@ mod tests {
 
         let history = protocol_track_info(Track::All, connection, true);
         let history = serde_json::to_value(history.http3.unwrap()).unwrap();
+        assert_eq!(history["current_stream_id"], 4);
         assert_eq!(history["events"].as_array().unwrap().len(), 7);
         assert_eq!(history["streams"].as_array().unwrap().len(), 2);
         assert_eq!(history["streams"][1]["event_indices"], json!([4, 5, 6]));
+    }
+
+    #[test]
+    fn http3_snapshot_preserves_its_limit_status_and_current_stream_id() {
+        let capture = Http3Capture::new();
+        let mut control = CaptureParser::control(
+            capture.clone(),
+            Http3EventDirection::ClientToServer,
+            h3::quic::StreamId::try_from(2).unwrap(),
+            Some(capture.settings()),
+        );
+        control.inspect(&[0, 4, 0]);
+        let id = (1u64 << 53) + 4;
+        let stream_id = h3::quic::StreamId::try_from(id).unwrap();
+        let (headers, _guard) = capture.register_request(stream_id).unwrap();
+        let mut request = CaptureParser::request(capture.clone(), stream_id, headers.clone());
+        request.inspect(&[1, 3, 0, 0, 0xd1]);
+        let mut connection = ConnectionTrack::default();
+        connection.set_http3_capture(capture, headers);
+        let before = protocol_track_info(Track::HTTP3, connection.clone(), true);
+        for _ in 0..512 {
+            request.inspect(&[0, 0]);
+        }
+        let after = protocol_track_info(Track::HTTP3, connection, true);
+        let before = serde_json::to_value(before.http3.unwrap()).unwrap();
+        let after = serde_json::to_value(after.http3.unwrap()).unwrap();
+        assert_eq!(before["capture_truncated"], false);
+        assert_eq!(after["capture_truncated"], true);
+        assert_eq!(after["current_stream_id"], id.to_string());
+        assert_eq!(after["current_stream_id"], after["streams"][0]["stream_id"]);
+        assert_eq!(after["events"].as_array().unwrap().len(), 512);
     }
 
     #[test]
