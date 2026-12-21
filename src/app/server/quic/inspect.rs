@@ -408,6 +408,14 @@ impl Http3Capture {
                 .store(true, Ordering::Relaxed);
         }
         self.record_server_frame(stream_id, Frame::Headers(response));
+        // After the complete 431 write h3 drops both halves. Quinn finishes the send
+        // half first, independently of a reset on the upload.
+        self.record_state(
+            Http3EventDirection::ServerToClient,
+            stream_id,
+            Http3StreamKind::Request,
+            Http3EventData::Finished,
+        );
         if let Some(end) = request
             .as_ref()
             .and_then(|request| request.inner.upload_end.get())

@@ -1451,19 +1451,29 @@ mod quic {
             (peer.unwrap(), conn.unwrap())
         }
 
+        enum Cancellation {
+            Upload,
+            OtherUpload,
+            Response,
+        }
+
         #[tokio::test]
-        async fn reset_during_431_only_suppresses_stop_for_that_upload() {
-            for reset_same_stream in [true, false] {
+        async fn automatic_431_finishes_only_after_a_complete_write() {
+            for cancel in [
+                Cancellation::Response,
+                Cancellation::Upload,
+                Cancellation::OtherUpload,
+            ] {
                 super::timeout(
                     super::Duration::from_secs(5),
-                    reset_during_rejection(reset_same_stream),
+                    cancel_during_rejection(cancel),
                 )
                 .await
                 .unwrap();
             }
         }
 
-        async fn reset_during_rejection(reset_same_stream: bool) {
+        async fn cancel_during_rejection(cancel: Cancellation) {
             use std::future::poll_fn;
 
             use super::{
@@ -1500,10 +1510,15 @@ mod quic {
                 None,
                 false,
             );
+            let reset_same_stream = matches!(cancel, Cancellation::Upload);
             let receive = async {
-                // Reset while the automatic 431 is blocked by the one-byte receive window.
+                // Cancel while the automatic 431 is blocked by the one-byte receive window.
                 let mut first = [0];
                 response.read_exact(&mut first).await.unwrap();
+                if matches!(cancel, Cancellation::Response) {
+                    response.stop(0x10cu32.into()).unwrap();
+                    return;
+                }
                 if reset_same_stream {
                     upload.reset(0x10cu32.into()).unwrap();
                 } else {
@@ -1523,18 +1538,40 @@ mod quic {
             let (close, ()) = tokio::join!(serve, receive);
             driver.abort();
             assert!(!close);
+            let events = capture.events();
+            if matches!(cancel, Cancellation::Response) {
+                let mut response = events.iter().filter(|(_, event)| {
+                    event.stream_id == id
+                        && (event.direction == Http3EventDirection::ServerToClient
+                            || matches!(event.event, Http3EventData::StopSending { .. }))
+                });
+                let (_, stop) = response.next().unwrap();
+                assert_eq!(stop.direction, Http3EventDirection::ClientToServer);
+                assert!(matches!(
+                    stop.event,
+                    Http3EventData::StopSending { error_code: 0x10c }
+                ));
+                assert!(response.next().is_none());
+                return;
+            }
             assert_eq!(
                 conn.stats().frame_tx.stop_sending > before.frame_tx.stop_sending,
                 !reset_same_stream
             );
             assert_eq!(peer.stats().frame_rx.stop_sending > 0, !reset_same_stream);
-            let events = capture.events();
             let mut ends = events
                 .iter()
                 .filter(|(_, event)| {
                     event.stream_id == id && !matches!(event.event, Http3EventData::Frame { .. })
                 })
                 .map(|(_, event)| (event.direction, &event.event));
+            assert!(matches!(
+                ends.next(),
+                Some((
+                    Http3EventDirection::ServerToClient,
+                    Http3EventData::Finished
+                ))
+            ));
             let end = ends.next().unwrap();
             if reset_same_stream {
                 assert!(matches!(
@@ -1872,6 +1909,7 @@ mod tests {
             history["http3"]["streams"][1]["server_payload_bytes"],
             rejected_length
         );
+        assert_eq!(history["http3"]["streams"][1]["server_ended"], true);
 
         let response = events
             .iter()
@@ -2012,6 +2050,9 @@ mod tests {
         let events = http3["events"].as_array().unwrap();
         let mut rejected = events.iter().filter(|event| event["stream_id"] == id);
         assert_eq!(rejected.next().unwrap()["headers"][0]["value"], "431");
+        let fin = rejected.next().unwrap();
+        assert_eq!(fin["event_type"], "Finished");
+        assert_eq!(fin["direction"], "ServerToClient");
         let stop = rejected.next().unwrap();
         assert_eq!(stop["event_type"], "StopSending");
         assert_eq!(stop["direction"], "ServerToClient");
