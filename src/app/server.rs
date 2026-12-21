@@ -1184,6 +1184,8 @@ mod quic {
         S::Future: Send,
     {
         let stream_id = resolver.frame_stream.id();
+        // Keep the shared HEADERS slot even if h3 drops the stream while resolving it.
+        let headers = capture.take_headers(stream_id);
         let (request, mut stream) = match resolver.resolve_request().await {
             Ok(request) => request,
             Err(error) => {
@@ -1198,7 +1200,7 @@ mod quic {
                         StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                         &HeaderMap::new(),
                     ) {
-                        capture.record_server_frame(stream_id, Http3Frame::Headers(frame));
+                        capture.record_header_rejection(stream_id, headers, frame);
                     }
                 }
                 tracing::debug!(%error, %remote_addr, "failed to resolve HTTP/3 request");
@@ -1244,7 +1246,7 @@ mod quic {
             track.set_client_hello_handshake(client_hello);
         }
 
-        if let Some(headers) = capture.take_headers(stream_id) {
+        if let Some(headers) = headers {
             let settings = capture.settings();
 
             // Control and request streams can arrive independently. Wait briefly for the mandatory
@@ -1545,7 +1547,11 @@ mod tests {
         (analysis, body.len())
     }
 
-    async fn send_oversized_headers(transport: &quinn::Connection) -> (u64, usize) {
+    async fn send_oversized_headers(
+        transport: &quinn::Connection,
+        extra_fields: usize,
+        finish: bool,
+    ) -> (u64, usize) {
         // The h3 client refuses to exceed the advertised field section limit.
         let mut block = Vec::new();
         let large = "a".repeat(super::MAX_HEADER_LIST_SIZE);
@@ -1558,6 +1564,8 @@ mod tests {
         ];
         qpack::encode_stateless(&mut block, fields.into_iter().map(qpack::HeaderField::from))
             .unwrap();
+        // QPACK static index 29 (accept: */*) costs one byte on the wire, 41 decoded.
+        block.extend(std::iter::repeat_n(0xdd, extra_fields));
         let mut wire = vec![1];
         quinn::VarInt::try_from(block.len())
             .unwrap()
@@ -1565,7 +1573,11 @@ mod tests {
         wire.extend_from_slice(&block);
         let (mut send, mut recv) = transport.open_bi().await.unwrap();
         send.write_all(&wire).await.unwrap();
-        send.finish().unwrap();
+        if finish {
+            send.finish().unwrap();
+        } else {
+            assert_eq!(send.stopped().await.unwrap(), Some(0u32.into()));
+        }
         let response = recv.read_to_end(1024).await.unwrap();
         let frames = pingly::h3::parse_response_stream(&response).unwrap();
         let [pingly::h3::Frame::Headers(headers)] = frames.as_slice() else {
@@ -1629,7 +1641,8 @@ mod tests {
             .is_some_and(|events| !events.is_empty()));
         assert_eq!(analysis["http3"]["streams"][0]["path"], "/api/http3");
 
-        let (rejected_id, rejected_length) = send_oversized_headers(&transport_handle).await;
+        let (rejected_id, rejected_length) =
+            send_oversized_headers(&transport_handle, 0, true).await;
         // Both responses become visible in the next request's connection snapshot.
         let (history, _) = get_http3_analysis(
             &mut send_request,
@@ -1638,6 +1651,7 @@ mod tests {
         )
         .await;
         let events = history["http3"]["events"].as_array().unwrap();
+        assert_eq!(history["http3"]["capture_truncated"], false);
         let rejection = events
             .iter()
             .find(|event| {
@@ -1779,6 +1793,29 @@ mod tests {
             assert_eq!(stops.next().unwrap()["error_code"], code, "HTTP {status}");
             assert!(stops.next().is_none());
         }
+
+        // An open upload can exceed the 1 MiB decoded limit well before the byte budget.
+        let (id, _) = send_oversized_headers(&transport_handle, 26_000, false).await;
+        let (history, _) = get_http3_analysis(
+            &mut send_request,
+            server_addr.port(),
+            "/api/http3?connection=reuse",
+        )
+        .await;
+        let http3 = &history["http3"];
+        assert_eq!(http3["capture_truncated"], true);
+        let events = http3["events"].as_array().unwrap();
+        let mut rejected = events.iter().filter(|event| event["stream_id"] == id);
+        assert_eq!(rejected.next().unwrap()["headers"][0]["value"], "431");
+        let stop = rejected.next().unwrap();
+        assert_eq!(stop["event_type"], "StopSending");
+        assert_eq!(stop["direction"], "ServerToClient");
+        assert_eq!(stop["error_code"], 0);
+        assert!(rejected.next().is_none());
+        assert!(events
+            .iter()
+            .any(|event| event["stream_id"] == http3["current_stream_id"]
+                && event["frame_type"] == "Headers"));
 
         drop(send_request);
         handle.request_graceful_shutdown();

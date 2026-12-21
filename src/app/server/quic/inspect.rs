@@ -157,8 +157,11 @@ struct Http3CaptureBudget {
     /// Events admitted to the connection timeline.
     events: AtomicUsize,
 
-    /// Set on the first omission, not when a frame exactly fills the budget.
+    /// Set when a frame or connection limit first prevents further capture.
     truncated: AtomicBool,
+
+    /// A rejected field section may exceed the decoder limit while the log still has room.
+    headers_omitted: AtomicBool,
 }
 
 impl Http3CaptureBudget {
@@ -372,10 +375,36 @@ impl Http3Capture {
             .collect()
     }
 
-    /// Keep inspecting until the first omitted byte or event. FIN can still be recorded
+    /// Keep inspecting until a frame or connection limit stops capture. FIN can be recorded
     /// after the byte limit, as long as there are event slots left.
     pub(in crate::server) fn is_active(&self) -> bool {
         !self.inner.budget.truncated.load(Ordering::Relaxed)
+    }
+
+    pub(in crate::server) fn is_truncated(&self) -> bool {
+        !self.is_active() || self.inner.budget.headers_omitted.load(Ordering::Relaxed)
+    }
+
+    /// h3 writes a 431 before dropping the unread request. Quinn then stops it with code zero.
+    pub(super) fn record_header_rejection(
+        &self,
+        stream_id: StreamId,
+        request: Option<HeadersCapture>,
+        response: HeadersFrame,
+    ) {
+        if request.as_ref().and_then(HeadersCapture::get).is_none() {
+            self.inner
+                .budget
+                .headers_omitted
+                .store(true, Ordering::Relaxed);
+        }
+        self.record_server_frame(stream_id, Frame::Headers(response));
+        self.record_state(
+            Http3EventDirection::ServerToClient,
+            stream_id,
+            Http3StreamKind::Request,
+            Http3EventData::StopSending { error_code: 0 },
+        );
     }
 
     /// Records a response frame after its complete write to QUIC.

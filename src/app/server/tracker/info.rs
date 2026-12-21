@@ -918,7 +918,7 @@ impl Http3TrackInfo {
             headers: capture.headers,
             events: capture.capture.events(),
             event_snapshot,
-            capture_truncated: !capture.capture.is_active(),
+            capture_truncated: capture.capture.is_truncated(),
         })
     }
 }
