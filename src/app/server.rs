@@ -1463,7 +1463,8 @@ mod tests {
 
     #[tokio::test]
     async fn http3_server_serves_analysis_and_shuts_down_cleanly() {
-        timeout(Duration::from_secs(10), run_http3_server_test())
+        let deadline = routes::REQUEST_BODY_READ_TIMEOUT + Duration::from_secs(10);
+        timeout(deadline, run_http3_server_test())
             .await
             .expect("HTTP/3 integration test timed out");
     }
@@ -1656,6 +1657,67 @@ mod tests {
         {}
 
         drop(stream);
+
+        // Keep the upload open. A declared oversize is rejected immediately, whereas a
+        // missing body times out with a read still pending in h3-quinn.
+        for (length, status, expected_code) in [
+            (
+                routes::MAX_REQUEST_BODY_SIZE + 1,
+                "413",
+                h3::error::Code::H3_NO_ERROR.value(),
+            ),
+            (1, "408", 0),
+        ] {
+            let (mut upload, mut response) = transport_handle.open_bi().await.unwrap();
+            let stream_id = u64::from(upload.id());
+            let length = length.to_string();
+            let fields = [
+                (":method", "POST"),
+                (":scheme", "https"),
+                (":authority", "localhost"),
+                (":path", "/api/http3"),
+                ("content-length", length.as_str()),
+            ];
+            let mut block = Vec::new();
+            qpack::encode_stateless(&mut block, fields.into_iter().map(qpack::HeaderField::from))
+                .unwrap();
+            let mut request = vec![1];
+            quinn_proto::coding::Codec::encode(
+                &quinn::VarInt::try_from(block.len()).unwrap(),
+                &mut request,
+            );
+            request.extend_from_slice(&block);
+            upload.write_all(&request).await.unwrap();
+            let code = upload.stopped().await.unwrap().unwrap().into_inner();
+            assert_eq!(code, expected_code, "HTTP {status}");
+            let bytes = response.read_to_end(4096).await.unwrap();
+            let frames = pingly::h3::parse_response_stream(&bytes).unwrap();
+            let pingly::h3::Frame::Headers(headers) = &frames[0] else {
+                panic!("missing rejection headers");
+            };
+            assert_eq!(headers.headers[0].name.as_ref(), b":status");
+            assert_eq!(headers.headers[0].value.as_ref(), status.as_bytes());
+            drop(upload);
+
+            let (history, _) = get_http3_analysis(
+                &mut send_request,
+                server_addr.port(),
+                "/api/http3?connection=reuse",
+            )
+            .await;
+            let mut stops = history["http3"]["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event["stream_id"] == stream_id
+                        && event["event_type"] == "StopSending"
+                        && event["direction"] == "ServerToClient"
+                });
+            assert_eq!(stops.next().unwrap()["error_code"], code, "HTTP {status}");
+            assert!(stops.next().is_none());
+        }
+
         drop(send_request);
         handle.request_graceful_shutdown();
         transport_handle.close(quinn::VarInt::from_u32(0x100), b"test complete");
