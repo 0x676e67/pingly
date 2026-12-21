@@ -843,7 +843,7 @@ where
                         stream_id,
                         None,
                     ),
-                    pending_grease: None,
+                    pending: None,
                 }))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -898,7 +898,7 @@ where
                         stream_id,
                         None,
                     ),
-                    pending_grease: None,
+                    pending: None,
                 }))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -909,6 +909,12 @@ where
     fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
         OpenStreams::<B>::close(&mut self.inner, code, reason);
     }
+}
+
+/// h3-quinn queues writes in `send_data` and flushes them in `poll_ready` or `poll_finish`.
+enum PendingWrite {
+    Control(Box<[u8]>),
+    Grease(OpaqueFrame),
 }
 
 /// Send half that observes control frames, response GREASE, and QUIC stream state.
@@ -922,8 +928,23 @@ where
     /// Control-stream parser or request-stream state recorder.
     capture: CaptureParser,
 
-    /// h3-quinn queues a write in `send_data` and completes it in `poll_ready`.
-    pending_grease: Option<OpaqueFrame>,
+    pending: Option<PendingWrite>,
+}
+
+impl<B: Buf> InspectedSendStream<B> {
+    fn record_write(&mut self) {
+        match self.pending.take() {
+            Some(PendingWrite::Control(bytes)) => self.capture.inspect(&bytes),
+            Some(PendingWrite::Grease(grease)) => {
+                if let Some(recorder) = &self.capture.recorder {
+                    recorder
+                        .capture
+                        .record_server_frame(recorder.stream_id, Frame::Opaque(grease));
+                }
+            }
+            None => {}
+        }
+    }
 }
 
 impl<B> SendStream<B> for InspectedSendStream<B>
@@ -933,17 +954,11 @@ where
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         match SendStream::poll_ready(&mut self.inner, cx) {
             Poll::Ready(Ok(())) => {
-                if let (Some(grease), Some(recorder)) =
-                    (self.pending_grease.take(), &self.capture.recorder)
-                {
-                    recorder
-                        .capture
-                        .record_server_frame(recorder.stream_id, Frame::Opaque(grease));
-                }
+                self.record_write();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
-                self.pending_grease = None;
+                self.pending = None;
                 record_send_termination(&mut self.capture, &error);
                 Poll::Ready(Err(error))
             }
@@ -954,28 +969,31 @@ where
     fn send_data<D: Into<WriteBuf<B>>>(&mut self, data: D) -> Result<(), StreamErrorIncoming> {
         let data = data.into();
         let chunk = data.chunk();
-        let grease = match &self.capture.recorder {
-            Some(recorder) if recorder.stream_kind != Http3StreamKind::Request => {
-                self.capture.inspect(chunk);
+        let pending = match &self.capture.recorder {
+            Some(recorder) if chunk.len() != data.remaining() || !recorder.capture.is_active() => {
                 None
             }
-            Some(recorder) if chunk.len() == data.remaining() && recorder.capture.is_active() => {
-                response_grease(chunk)
+            Some(recorder) if recorder.stream_kind == Http3StreamKind::Request => {
+                response_grease(chunk).map(PendingWrite::Grease)
             }
+            // h3 encodes the stream type, SETTINGS and GOAWAY inline.
+            Some(_) if self.capture.active.is_some() => Some(PendingWrite::Control(chunk.into())),
             _ => None,
         };
         SendStream::send_data(&mut self.inner, data)?;
-        self.pending_grease = grease;
+        self.pending = pending;
         Ok(())
     }
 
     fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         match SendStream::poll_finish(&mut self.inner, cx) {
             Poll::Ready(Ok(())) => {
+                self.record_write();
                 self.capture.finish();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => {
+                self.pending = None;
                 record_send_termination(&mut self.capture, &error);
                 Poll::Ready(Err(error))
             }
@@ -984,7 +1002,7 @@ where
     }
 
     fn reset(&mut self, reset_code: u64) {
-        self.pending_grease = None;
+        self.pending = None;
         self.capture.terminate_with_direction(
             Http3EventDirection::ServerToClient,
             Http3EventData::Reset {
@@ -1054,7 +1072,7 @@ impl<B: Buf> InspectedBidiStream<B> {
             send: InspectedSendStream {
                 inner: send,
                 capture: send_capture,
-                pending_grease: None,
+                pending: None,
             },
             recv: InspectedRecvStream {
                 inner: recv,

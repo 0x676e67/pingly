@@ -1430,6 +1430,89 @@ mod quic {
     mod tests {
         use super::{request_stream_limit, MAX_REQUEST_STREAMS_PER_CONNECTION};
 
+        #[tokio::test]
+        async fn goaway_is_recorded_only_after_the_control_write_completes() {
+            for stop in [false, true] {
+                super::timeout(super::Duration::from_secs(5), check_control_write(stop))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        async fn check_control_write(stop: bool) {
+            use pingly::h3::FrameType;
+
+            use super::{
+                inspect::Http3EventData, Http3Capture, Http3Connection, InspectedConnection,
+            };
+            use crate::server::tests::{test_acceptor, test_client_config};
+
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (acceptor, cert) = test_acceptor();
+            let server = super::bind(bind, acceptor.default_config(), 1, false).unwrap();
+            let client = quinn::Endpoint::client(bind).unwrap();
+            let mut config = test_client_config(cert);
+            // Permit only one unconsumed byte, so a GOAWAY cannot fit without a read.
+            let mut transport = quinn::TransportConfig::default();
+            transport.stream_receive_window(1u32.into());
+            config.transport_config(transport.into());
+            let connect = client
+                .connect_with(config, server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let (peer, conn) =
+                tokio::join!(connect, async { server.accept().await.unwrap().await });
+            let peer = peer.unwrap();
+            let capture = Http3Capture::new();
+            let inspected =
+                InspectedConnection::new(h3_quinn::Connection::new(conn.unwrap()), capture.clone());
+            let mut builder = super::connection_builder();
+            builder.send_grease(false);
+            let (connection, mut control) = tokio::join!(builder.build(inspected), async {
+                loop {
+                    let mut stream = peer.accept_uni().await.unwrap();
+                    let mut kind = [0];
+                    stream.read_exact(&mut kind).await.unwrap();
+                    if kind == [0] {
+                        let mut header = [0; 2];
+                        stream.read_exact(&mut header).await.unwrap();
+                        assert_eq!(header[0], 4);
+                        assert!(header[1] < 64);
+                        stream
+                            .read_exact(&mut vec![0; usize::from(header[1])])
+                            .await
+                            .unwrap();
+                        break stream;
+                    }
+                }
+            });
+            let mut connection: Http3Connection = connection.unwrap();
+            let events = capture.events();
+            let goaways = || {
+                events
+                    .iter()
+                    .filter(|(_, event)| {
+                        matches!(&event.event, Http3EventData::Frame { frame }
+                            if frame.frame_type() == FrameType::GoAway)
+                    })
+                    .count()
+            };
+            let mut shutdown = std::pin::pin!(connection.shutdown(1));
+            assert!(futures_util::poll!(&mut shutdown).is_pending());
+            assert_eq!(goaways(), 0);
+            if stop {
+                control.stop(0u32.into()).unwrap();
+                assert!(shutdown.await.is_err());
+                assert_eq!(goaways(), 0);
+                return;
+            }
+            let mut wire = [0; 3];
+            let (write, read) = tokio::join!(shutdown, control.read_exact(&mut wire));
+            write.unwrap();
+            read.unwrap();
+            assert_eq!(wire, [7, 1, 0]);
+            assert_eq!(goaways(), 1);
+        }
+
         #[test]
         fn request_stream_limit_follows_connection_policy() {
             assert_eq!(
@@ -1798,7 +1881,7 @@ mod tests {
         endpoint.wait_idle().await;
     }
 
-    fn test_acceptor() -> (RustlsAcceptor, CertificateDer<'static>) {
+    pub(super) fn test_acceptor() -> (RustlsAcceptor, CertificateDer<'static>) {
         let mut params = CertificateParams::default();
         params.subject_alt_names = vec![SanType::DnsName(
             "localhost".try_into().expect("valid DNS name"),
@@ -1821,7 +1904,7 @@ mod tests {
         (RustlsAcceptor::new(config), certificate_der)
     }
 
-    fn test_client_config(certificate: CertificateDer<'static>) -> quinn::ClientConfig {
+    pub(super) fn test_client_config(certificate: CertificateDer<'static>) -> quinn::ClientConfig {
         let mut roots = RootCertStore::empty();
         roots
             .add(certificate)
