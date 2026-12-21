@@ -21,8 +21,8 @@ use h3::quic::{
     SendStreamUnframed, StreamErrorIncoming, StreamId, WriteBuf,
 };
 use pingly::h3::{
-    Frame, FrameType, HeadersFrame, Http3ParseError, Http3Parser, OpaqueFrame, SettingsFrame,
-    StreamTypeName,
+    Frame, FrameType, HeadersFrame, Http3FrameError, Http3ParseError, Http3Parser, OpaqueFrame,
+    SettingsFrame, StreamTypeName,
 };
 use quinn_proto::{coding::Codec, VarInt};
 use serde::{Serialize, Serializer};
@@ -162,7 +162,7 @@ struct Http3CaptureBudget {
     /// Set when a frame or connection limit first prevents further capture.
     truncated: AtomicBool,
 
-    /// A rejected field section may exceed the decoder limit while the log still has room.
+    /// An opening or trailing field section can exceed the decoder limit before the log fills.
     headers_omitted: AtomicBool,
 }
 
@@ -733,8 +733,13 @@ impl CaptureParser {
         }
 
         if let Err(error) = result {
-            if matches!(error, Http3ParseError::FrameTooLarge { .. }) {
-                recorder.capture.inner.budget.mark_truncated();
+            let budget = &recorder.capture.inner.budget;
+            match error {
+                Http3ParseError::FrameTooLarge { .. } => budget.mark_truncated(),
+                Http3ParseError::Frame(Http3FrameError::FieldSectionTooLarge) => {
+                    budget.headers_omitted.store(true, Ordering::Relaxed);
+                }
+                _ => {}
             }
             tracing::debug!(
                 ?error,
@@ -1423,6 +1428,47 @@ mod tests {
             capture.is_active(),
             "a DATA preview still counts the full frame"
         );
+    }
+
+    #[test]
+    fn decoded_header_limit_is_reported_before_any_431_write() {
+        let capture = Http3Capture::new();
+        let id = StreamId::try_from(0).unwrap();
+        let (headers, _guard) = capture.register_request(id).unwrap();
+        let mut request = CaptureParser::request(capture.clone(), id, headers.clone());
+        request.inspect(&crate::server::tests::oversized_headers(26_000));
+        assert!(headers.get().is_none());
+        assert!(capture.is_truncated());
+        assert!(capture.is_active());
+    }
+
+    #[test]
+    fn oversized_decoded_trailers_mark_truncation_without_stopping_capture() {
+        use quinn_proto::coding::Codec;
+
+        let capture = Http3Capture::new();
+        let id = StreamId::try_from(0).unwrap();
+        let (headers, _guard) = capture.register_request(id).unwrap();
+        let mut request = CaptureParser::request(capture.clone(), id, headers.clone());
+        request.inspect(&[1, 3, 0, 0, 0xd1]);
+
+        // QPACK static index 29 (accept: */*) expands from one byte to 41 per field.
+        let fields = 26_000;
+        let mut trailers = vec![1];
+        quinn::VarInt::try_from(fields + 2)
+            .unwrap()
+            .encode(&mut trailers);
+        trailers.extend_from_slice(&[0, 0]);
+        trailers.extend(std::iter::repeat_n(0xdd, fields));
+        request.inspect(&trailers);
+        assert!(headers.get().is_some());
+        assert!(capture.is_truncated());
+        assert!(capture.is_active());
+
+        let next = StreamId::try_from(4).unwrap();
+        let (headers, _guard) = capture.register_request(next).unwrap();
+        CaptureParser::request(capture.clone(), next, headers).inspect(&[1, 3, 0, 0, 0xd1]);
+        assert_eq!(capture.event_snapshot(Some(4)).len(), 1);
     }
 
     #[test]

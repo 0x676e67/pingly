@@ -738,7 +738,7 @@ mod tests {
         let error = parser.push(&headers).unwrap_err();
         assert_eq!(
             error.error(),
-            &Http3ParseError::Frame(Http3FrameError::QpackDecompression)
+            &Http3ParseError::Frame(Http3FrameError::FieldSectionTooLarge)
         );
 
         let mut parser = Http3Parser::request_with_limits(64, 64);
@@ -976,7 +976,7 @@ mod tests {
         let mut parser = Http3Parser::response_with_limits(64, 64);
         assert_eq!(
             parser.push(&promise).unwrap_err().error(),
-            &Http3ParseError::Frame(Http3FrameError::QpackDecompression)
+            &Http3ParseError::Frame(Http3FrameError::FieldSectionTooLarge)
         );
     }
 

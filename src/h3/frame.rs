@@ -411,6 +411,10 @@ pub enum Http3FrameError {
     #[error("incomplete HTTP/3 PUSH_PROMISE push ID")]
     IncompletePushId,
 
+    /// A decoded HEADERS or PUSH_PROMISE field section exceeded the configured limit.
+    #[error("HTTP/3 field section exceeds the decoded size limit")]
+    FieldSectionTooLarge,
+
     /// QPACK could not decode a HEADERS or PUSH_PROMISE field section.
     #[error("failed to decode the HTTP/3 QPACK field section")]
     QpackDecompression,
@@ -865,8 +869,10 @@ pub(super) fn decode_field_section(
     mut encoded: &[u8],
     max_field_section_size: u64,
 ) -> Result<::qpack::Decoded, Http3FrameError> {
-    ::qpack::decode_stateless(&mut encoded, max_field_section_size)
-        .map_err(|_| Http3FrameError::QpackDecompression)
+    ::qpack::decode_stateless(&mut encoded, max_field_section_size).map_err(|error| match error {
+        ::qpack::DecoderError::HeaderTooLong(_) => Http3FrameError::FieldSectionTooLarge,
+        _ => Http3FrameError::QpackDecompression,
+    })
 }
 
 pub(super) fn parse_headers(
