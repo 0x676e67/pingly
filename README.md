@@ -63,7 +63,7 @@ Match `http3.current_stream_id` to `http3.streams[].stream_id` even when several
 a path. IDs above JavaScript's safe integer range are decimal strings.
 
 `http3.capture_truncated` becomes true when a frame declares more than 1 MiB of payload,
-a rejected request's decoded headers exceed 1 MiB, or the connection's 1 MiB or
+decoded request headers or trailers exceed 1 MiB, or the connection's 1 MiB or
 512-event limit causes an omission. Stream payload counts are then lower bounds, and the
 current stream can be missing from the timeline. A DATA frame's own `truncated` flag only
 describes its 64-byte preview. Its full payload length still counts.
