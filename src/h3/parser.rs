@@ -126,6 +126,8 @@ enum MessageState {
 
     NoContent,
 
+    ResetContent,
+
     Tunnel,
 
     Trailers,
@@ -564,8 +566,10 @@ impl Http3Parser {
                     (MessageState::Initial, FrameType::Data) => {
                         return Err(Http3ParseError::ExpectedHeaders);
                     }
-                    (MessageState::NoContent, FrameType::Data) if payload.is_empty() => {}
-                    (
+                    (MessageState::NoContent | MessageState::ResetContent, FrameType::Data)
+                        if payload.is_empty() => {}
+                    (MessageState::ResetContent, FrameType::Data)
+                    | (
                         MessageState::NoContent | MessageState::Trailers,
                         FrameType::Data | FrameType::Headers,
                     ) => {
@@ -612,6 +616,7 @@ impl Http3Parser {
                     [b'1', b'0'..=b'9', b'0'..=b'9'] => MessageState::Initial,
                     [b'2', b'0'..=b'9', b'0'..=b'9'] if connect => MessageState::Tunnel,
                     b"204" | b"304" => MessageState::NoContent,
+                    b"205" => MessageState::ResetContent,
                     [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9'] => MessageState::Body,
                     _ => return Err(Http3ParseError::InvalidResponsePseudoHeaders),
                 }
@@ -654,6 +659,7 @@ pub fn parse_request_stream(data: &[u8]) -> Result<Vec<Frame>, Http3ParseError> 
 /// `:status` pseudo-header. Trailers cannot contain pseudo-headers.
 /// [204](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.5) and
 /// [304](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5) allow neither content nor trailers.
+/// [205](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.6) forbids content but allows trailers.
 /// PUSH_PROMISE retains its opaque payload after checking the push ID and QPACK field section.
 /// See [RFC 9114, Section 4.3](https://www.rfc-editor.org/rfc/rfc9114#section-4.3).
 ///
@@ -946,6 +952,21 @@ mod tests {
             // Neither an extension nor an empty DATA frame adds content.
             assert!(parse_response_stream(&[headers, &[0x21, 0, 0, 0]].concat()).is_ok());
         }
+    }
+
+    #[test]
+    fn reset_content_rejects_content_but_allows_trailers_and_connect_tunnels() {
+        // QPACK static name reference 25 (:status) with a literal value.
+        let headers = [1, 8, 0, 0, 0x5f, 0x0a, 3, b'2', b'0', b'5'];
+        let body = [&headers[..], &[0, 1, b'x']].concat();
+        assert_eq!(
+            parse_response_stream(&body),
+            Err(Http3ParseError::UnexpectedFrame { type_id: 0 })
+        );
+        assert!(parse_connect_response_stream(&body).is_ok());
+
+        let empty_data_and_trailers = [0, 0, 1, 7, 0, 0, 0x57, 3, b'"', b'a', b'"'];
+        assert!(parse_response_stream(&[&headers[..], &empty_data_and_trailers].concat()).is_ok());
     }
 
     #[test]
