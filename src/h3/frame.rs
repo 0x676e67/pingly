@@ -407,7 +407,11 @@ pub enum Http3FrameError {
         value: u64,
     },
 
-    /// QPACK could not decode a complete HEADERS field section.
+    /// A PUSH_PROMISE payload did not begin with a complete QUIC varint.
+    #[error("incomplete HTTP/3 PUSH_PROMISE push ID")]
+    IncompletePushId,
+
+    /// QPACK could not decode a HEADERS or PUSH_PROMISE field section.
     #[error("failed to decode the HTTP/3 QPACK field section")]
     QpackDecompression,
 
@@ -857,13 +861,19 @@ pub(super) fn parse_settings(payload: &[u8]) -> Result<SettingsFrame, Http3Frame
     })
 }
 
+pub(super) fn decode_field_section(
+    mut encoded: &[u8],
+    max_field_section_size: u64,
+) -> Result<::qpack::Decoded, Http3FrameError> {
+    ::qpack::decode_stateless(&mut encoded, max_field_section_size)
+        .map_err(|_| Http3FrameError::QpackDecompression)
+}
+
 pub(super) fn parse_headers(
     payload: &[u8],
     max_field_section_size: u64,
 ) -> Result<HeadersFrame, Http3FrameError> {
-    let mut encoded = payload;
-    let decoded = ::qpack::decode_stateless(&mut encoded, max_field_section_size)
-        .map_err(|_| Http3FrameError::QpackDecompression)?;
+    let decoded = decode_field_section(payload, max_field_section_size)?;
     let headers = decoded
         .fields
         .into_iter()

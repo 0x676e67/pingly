@@ -3,8 +3,8 @@
 use bytes::{Buf, BytesMut};
 
 use super::frame::{
-    parse_data, parse_headers, parse_priority_update, parse_settings, Frame, FrameType,
-    HeaderField, Http3FrameError, OpaqueFrame, StreamType, StreamTypeName,
+    decode_field_section, parse_data, parse_headers, parse_priority_update, parse_settings, Frame,
+    FrameType, HeaderField, Http3FrameError, OpaqueFrame, StreamType, StreamTypeName,
 };
 use crate::{quic::varint, tls::HexBytes};
 
@@ -113,7 +113,7 @@ impl Http3PushError {
 enum StreamKind {
     Request,
 
-    Response,
+    Response { connect: bool },
 
     Unidirectional,
 }
@@ -124,13 +124,17 @@ enum MessageState {
 
     Body,
 
+    NoContent,
+
+    Tunnel,
+
     Trailers,
 }
 
 /// Incrementally parses frames from one decrypted HTTP/3 QUIC stream.
 ///
-/// Use [`Self::request`] for the client direction of a request stream, [`Self::response`] for its
-/// server direction, and
+/// Use [`Self::request`] for the client direction of a request stream, [`Self::response`] or
+/// [`Self::connect_response`] for its server direction, and
 /// [`Self::unidirectional`] when the input begins with a unidirectional stream-type varint.
 /// QPACK encoder and decoder streams are identified and ignored because they do not contain
 /// HTTP/3 frames.
@@ -202,9 +206,20 @@ impl Http3Parser {
         )
     }
 
-    /// Creates a parser for the server-to-client direction of a request stream.
+    /// Creates a response parser for methods other than CONNECT.
+    /// Use [`Self::connect_response`] when a successful response opens a tunnel.
     pub fn response() -> Self {
         Self::response_with_capacity(DEFAULT_BUFFER_CAPACITY)
+    }
+
+    /// Parses a CONNECT response. After [any 2xx](https://www.rfc-editor.org/rfc/rfc9110#section-9.3.6),
+    /// including 204, DATA carries tunnel bytes.
+    /// See [RFC 9114, Section 4.4](https://www.rfc-editor.org/rfc/rfc9114#section-4.4).
+    pub fn connect_response() -> Self {
+        Self {
+            kind: StreamKind::Response { connect: true },
+            ..Self::response()
+        }
     }
 
     /// Creates a response parser with the requested initial allocation.
@@ -232,7 +247,7 @@ impl Http3Parser {
         max_field_section_size: u64,
     ) -> Self {
         Self::with_capacity_and_limits(
-            StreamKind::Response,
+            StreamKind::Response { connect: false },
             capacity,
             max_frame_size,
             max_field_section_size,
@@ -457,7 +472,7 @@ impl Http3Parser {
         }
 
         match self.kind {
-            StreamKind::Request | StreamKind::Response
+            StreamKind::Request | StreamKind::Response { .. }
                 if self.message_state == MessageState::Initial =>
             {
                 Err(Http3ParseError::ExpectedHeaders)
@@ -475,7 +490,7 @@ impl Http3Parser {
                 }
                 _ => Ok(()),
             },
-            StreamKind::Request | StreamKind::Response => Ok(()),
+            StreamKind::Request | StreamKind::Response { .. } => Ok(()),
         }
     }
 
@@ -511,7 +526,7 @@ impl Http3Parser {
                     return Err(Http3ParseError::UnexpectedFrame { type_id });
                 }
             }
-            StreamKind::Request | StreamKind::Response => {
+            StreamKind::Request | StreamKind::Response { .. } => {
                 // Connection-level frames are forbidden on request streams. PUSH_PROMISE is
                 // allowed only in the server-to-client direction. ORIGIN and PRIORITY_UPDATE are
                 // control-stream extensions:
@@ -530,16 +545,33 @@ impl Http3Parser {
                 ) {
                     return Err(Http3ParseError::UnexpectedFrame { type_id });
                 }
-                if self.kind == StreamKind::Request && frame_type == FrameType::PushPromise {
-                    return Err(Http3ParseError::UnexpectedFrame { type_id });
-                }
-                if self.message_state == MessageState::Initial && frame_type == FrameType::Data {
-                    return Err(Http3ParseError::ExpectedHeaders);
-                }
-                if self.message_state == MessageState::Trailers
-                    && matches!(frame_type, FrameType::Data | FrameType::Headers)
+                if self.message_state == MessageState::Tunnel
+                    && matches!(frame_type, FrameType::Headers | FrameType::PushPromise)
                 {
                     return Err(Http3ParseError::UnexpectedFrame { type_id });
+                }
+                if frame_type == FrameType::PushPromise {
+                    if self.kind == StreamKind::Request {
+                        return Err(Http3ParseError::UnexpectedFrame { type_id });
+                    }
+                    // Keep the original payload after validating both parts of the promise.
+                    // <https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5>
+                    let (_, id_len) =
+                        varint::decode(payload).ok_or(Http3FrameError::IncompletePushId)?;
+                    decode_field_section(&payload[id_len..], self.max_field_section_size)?;
+                }
+                match (self.message_state, frame_type) {
+                    (MessageState::Initial, FrameType::Data) => {
+                        return Err(Http3ParseError::ExpectedHeaders);
+                    }
+                    (MessageState::NoContent, FrameType::Data) if payload.is_empty() => {}
+                    (
+                        MessageState::NoContent | MessageState::Trailers,
+                        FrameType::Data | FrameType::Headers,
+                    ) => {
+                        return Err(Http3ParseError::UnexpectedFrame { type_id });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -569,7 +601,7 @@ impl Http3Parser {
     fn record_headers(&mut self, headers: &[HeaderField]) -> Result<(), Http3ParseError> {
         let mut fields = headers.iter();
         let next = match (self.kind, self.message_state) {
-            (StreamKind::Response, MessageState::Initial) => {
+            (StreamKind::Response { connect }, MessageState::Initial) => {
                 let status = fields
                     .next()
                     .filter(|field| field.name.as_ref() == b":status")
@@ -578,6 +610,8 @@ impl Http3Parser {
                 match status.value.as_ref() {
                     b"101" => return Err(Http3ParseError::InvalidResponsePseudoHeaders),
                     [b'1', b'0'..=b'9', b'0'..=b'9'] => MessageState::Initial,
+                    [b'2', b'0'..=b'9', b'0'..=b'9'] if connect => MessageState::Tunnel,
+                    b"204" | b"304" => MessageState::NoContent,
                     [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9'] => MessageState::Body,
                     _ => return Err(Http3ParseError::InvalidResponsePseudoHeaders),
                 }
@@ -585,7 +619,9 @@ impl Http3Parser {
             (_, MessageState::Initial) => MessageState::Body,
             _ => MessageState::Trailers,
         };
-        if self.kind == StreamKind::Response && fields.any(|field| field.name.starts_with(b":")) {
+        if matches!(self.kind, StreamKind::Response { .. })
+            && fields.any(|field| field.name.starts_with(b":"))
+        {
             return Err(Http3ParseError::InvalidResponsePseudoHeaders);
         }
         self.message_state = next;
@@ -611,10 +647,14 @@ pub fn parse_request_stream(data: &[u8]) -> Result<Vec<Frame>, Http3ParseError> 
     parse_complete(Http3Parser::request(), data)
 }
 
-/// Parses a complete decrypted HTTP/3 response direction.
+/// Parses a complete decrypted HTTP/3 response to a request other than CONNECT.
+/// Use [`parse_connect_response_stream`] for CONNECT requests.
 ///
 /// Informational responses may precede one final response. Each response must begin with a
 /// `:status` pseudo-header. Trailers cannot contain pseudo-headers.
+/// [204](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.5) and
+/// [304](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5) allow neither content nor trailers.
+/// PUSH_PROMISE retains its opaque payload after checking the push ID and QPACK field section.
 /// See [RFC 9114, Section 4.3](https://www.rfc-editor.org/rfc/rfc9114#section-4.3).
 ///
 /// # Errors
@@ -623,6 +663,17 @@ pub fn parse_request_stream(data: &[u8]) -> Result<Vec<Frame>, Http3ParseError> 
 /// exceeds default limits, or contains a malformed frame or QPACK field section.
 pub fn parse_response_stream(data: &[u8]) -> Result<Vec<Frame>, Http3ParseError> {
     parse_complete(Http3Parser::response(), data)
+}
+
+/// Parses a complete CONNECT response, including tunnel DATA after a successful 2xx.
+/// Other final statuses follow the usual [response rules](parse_response_stream).
+///
+/// # Errors
+///
+/// Returns a response parsing error for malformed input, including HEADERS or PUSH_PROMISE
+/// after the tunnel opens.
+pub fn parse_connect_response_stream(data: &[u8]) -> Result<Vec<Frame>, Http3ParseError> {
+    parse_complete(Http3Parser::connect_response(), data)
 }
 
 /// Parses a complete client-initiated unidirectional stream, including its stream-type varint.
@@ -649,8 +700,8 @@ mod tests {
     use bytes::BytesMut;
 
     use super::{
-        parse_request_stream, parse_response_stream, parse_unidirectional_stream, Http3ParseError,
-        Http3Parser,
+        parse_connect_response_stream, parse_request_stream, parse_response_stream,
+        parse_unidirectional_stream, Http3ParseError, Http3Parser,
     };
     use crate::{
         h3::{Frame, FrameType, Http3FrameError, SettingValue},
@@ -828,6 +879,105 @@ mod tests {
                 Err(Http3ParseError::InvalidResponsePseudoHeaders)
             );
         }
+    }
+
+    #[test]
+    fn connect_allows_tunnel_data_after_a_204_response() {
+        let response = [1, 4, 0, 0, 0xff, 1, 0, 1, b'x'];
+        assert_eq!(
+            parse_response_stream(&response),
+            Err(Http3ParseError::UnexpectedFrame { type_id: 0 })
+        );
+        let mut parser = Http3Parser::connect_response();
+        let mut frames = parser.push(&response[..6]).unwrap();
+        let data = parser.push(&response[6..]).unwrap();
+        parser.finish().unwrap();
+        assert!(matches!(&data[0], Frame::Data(frame) if frame.data.as_bytes() == b"x"));
+        frames.extend(data);
+        assert_eq!(parse_connect_response_stream(&response).unwrap(), frames);
+
+        parser.clear();
+        let early_hints = [1, 3, 0, 0, 0xd8];
+        parser.push(&early_hints).unwrap();
+        assert_eq!(parser.finish(), Err(Http3ParseError::ExpectedHeaders));
+        assert_eq!(parser.push(&response).unwrap(), frames);
+        parser.finish().unwrap();
+    }
+
+    #[test]
+    fn connect_switches_to_a_tunnel_only_on_success() {
+        let ok = [1, 3, 0, 0, 0xd9];
+        let etag = [1, 7, 0, 0, 0x57, 3, b'"', b'a', b'"'];
+        for frame in [&etag[..], &[5, 0]] {
+            assert_eq!(
+                parse_connect_response_stream(&[&ok[..], frame].concat()),
+                Err(Http3ParseError::UnexpectedFrame {
+                    type_id: frame[0].into()
+                })
+            );
+        }
+        let not_modified = [1, 3, 0, 0, 0xda];
+        assert_eq!(
+            parse_connect_response_stream(&[&not_modified[..], &[0, 1, b'x']].concat()),
+            Err(Http3ParseError::UnexpectedFrame { type_id: 0 })
+        );
+        let not_found = [1, 3, 0, 0, 0xdb];
+        assert!(parse_connect_response_stream(&[&not_found[..], &etag].concat()).is_ok());
+    }
+
+    #[test]
+    fn responses_without_content_reject_body_bytes_and_trailers() {
+        let not_modified = [1, 3, 0, 0, 0xda];
+        let no_content = [1, 4, 0, 0, 0xff, 1];
+        let data = [0, 1, b'x'];
+        let etag = [1, 7, 0, 0, 0x57, 3, b'"', b'a', b'"'];
+        for headers in [&not_modified[..], &no_content] {
+            assert!(parse_response_stream(headers).is_ok());
+            for frame in [&data[..], &etag] {
+                let mut parser = Http3Parser::response();
+                parser.push(headers).unwrap();
+                assert_eq!(
+                    parser.push(frame).unwrap_err().error(),
+                    &Http3ParseError::UnexpectedFrame {
+                        type_id: frame[0].into()
+                    }
+                );
+            }
+            // Neither an extension nor an empty DATA frame adds content.
+            assert!(parse_response_stream(&[headers, &[0x21, 0, 0, 0]].concat()).is_ok());
+        }
+    }
+
+    #[test]
+    fn response_push_promise_requires_a_push_id_and_bounded_field_section() {
+        let ok = [1, 3, 0, 0, 0xd9];
+        for (payload, error) in [
+            (&[][..], Http3FrameError::IncompletePushId),
+            (&[0x40], Http3FrameError::IncompletePushId),
+            (&[0], Http3FrameError::QpackDecompression),
+            (&[0, 0], Http3FrameError::QpackDecompression),
+            (&[0, 0, 0, 0xff], Http3FrameError::QpackDecompression),
+        ] {
+            let mut response = vec![5, payload.len() as u8];
+            response.extend_from_slice(payload);
+            response.extend_from_slice(&ok);
+            assert_eq!(
+                parse_response_stream(&response),
+                Err(Http3ParseError::Frame(error))
+            );
+        }
+
+        // Push ID 64 followed by a stateless GET request.
+        let promise = [5, 10, 0x40, 0x40, 0, 0, 0xd1, 0xd7, 0x50, 1, b'a', 0xc1];
+        let response = [&promise[..], &ok].concat();
+        let frames = parse_response_stream(&response).unwrap();
+        assert!(matches!(&frames[0], Frame::Opaque(frame)
+            if frame.frame_type == FrameType::PushPromise && frame.payload.as_bytes() == &promise[2..]));
+        let mut parser = Http3Parser::response_with_limits(64, 64);
+        assert_eq!(
+            parser.push(&promise).unwrap_err().error(),
+            &Http3ParseError::Frame(Http3FrameError::QpackDecompression)
+        );
     }
 
     #[test]
