@@ -945,8 +945,7 @@ mod quic {
             .map(|data| data.client_hello());
 
         let capture = Http3Capture::new();
-        let inspected =
-            InspectedConnection::new(h3_quinn::Connection::new(connection), capture.clone());
+        let inspected = InspectedConnection::new(connection, capture.clone());
         let connection = match connection_builder().build(inspected).await {
             Ok(connection) => connection,
             Err(error) => {
@@ -1184,6 +1183,8 @@ mod quic {
         S::Future: Send,
     {
         let stream_id = resolver.frame_stream.id();
+        // Keep the shared HEADERS slot even if h3 drops the stream while resolving it.
+        let headers = capture.take_headers(stream_id);
         let (request, mut stream) = match resolver.resolve_request().await {
             Ok(request) => request,
             Err(error) => {
@@ -1198,7 +1199,7 @@ mod quic {
                         StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                         &HeaderMap::new(),
                     ) {
-                        capture.record_server_frame(stream_id, Http3Frame::Headers(frame));
+                        capture.record_header_rejection(stream_id, headers, frame);
                     }
                 }
                 tracing::debug!(%error, %remote_addr, "failed to resolve HTTP/3 request");
@@ -1244,7 +1245,7 @@ mod quic {
             track.set_client_hello_handshake(client_hello);
         }
 
-        if let Some(headers) = capture.take_headers(stream_id) {
+        if let Some(headers) = headers {
             let settings = capture.settings();
 
             // Control and request streams can arrive independently. Wait briefly for the mandatory
@@ -1430,6 +1431,131 @@ mod quic {
     mod tests {
         use super::{request_stream_limit, MAX_REQUEST_STREAMS_PER_CONNECTION};
 
+        async fn flow_controlled_connection() -> (quinn::Connection, quinn::Connection) {
+            use crate::server::tests::{test_acceptor, test_client_config};
+
+            let bind = "127.0.0.1:0".parse().unwrap();
+            let (acceptor, cert) = test_acceptor();
+            let server = super::bind(bind, acceptor.default_config(), 2, false).unwrap();
+            let client = quinn::Endpoint::client(bind).unwrap();
+            let mut config = test_client_config(cert);
+            // Keep the write pending until the client reads the next byte.
+            let mut transport = quinn::TransportConfig::default();
+            transport.stream_receive_window(1u32.into());
+            config.transport_config(transport.into());
+            let connect = client
+                .connect_with(config, server.local_addr().unwrap(), "localhost")
+                .unwrap();
+            let (peer, conn) =
+                tokio::join!(connect, async { server.accept().await.unwrap().await });
+            (peer.unwrap(), conn.unwrap())
+        }
+
+        #[tokio::test]
+        async fn reset_during_431_only_suppresses_stop_for_that_upload() {
+            for reset_same_stream in [true, false] {
+                super::timeout(
+                    super::Duration::from_secs(5),
+                    reset_during_rejection(reset_same_stream),
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        async fn reset_during_rejection(reset_same_stream: bool) {
+            use std::future::poll_fn;
+
+            use super::{
+                inspect::{Http3EventData, Http3EventDirection},
+                Http3Capture, Http3Connection, InspectedConnection,
+            };
+
+            let (peer, conn) = flow_controlled_connection().await;
+            // A discarded GREASE stream would contribute an unrelated STOP_SENDING.
+            let (mut driver, _requests) = h3::client::builder()
+                .send_grease(false)
+                .build::<_, _, bytes::Bytes>(h3_quinn::Connection::new(peer.clone()))
+                .await
+                .unwrap();
+            let driver = tokio::spawn(async move { poll_fn(|cx| driver.poll_close(cx)).await });
+            let capture = Http3Capture::new();
+            let inspected = InspectedConnection::new(conn.clone(), capture.clone());
+            let mut h3: Http3Connection =
+                super::connection_builder().build(inspected).await.unwrap();
+
+            let (mut upload, mut response) = peer.open_bi().await.unwrap();
+            let id = u64::from(upload.id());
+            upload
+                .write_all(&crate::server::tests::oversized_headers(0))
+                .await
+                .unwrap();
+            let resolver = h3.accept().await.unwrap().unwrap();
+            let before = conn.stats();
+            let serve = super::serve_request_inner(
+                resolver,
+                conn.remote_address(),
+                axum::Router::new(),
+                capture.clone(),
+                None,
+                false,
+            );
+            let receive = async {
+                // Reset while the automatic 431 is blocked by the one-byte receive window.
+                let mut first = [0];
+                response.read_exact(&mut first).await.unwrap();
+                if reset_same_stream {
+                    upload.reset(0x10cu32.into()).unwrap();
+                } else {
+                    let (mut other, _response) = peer.open_bi().await.unwrap();
+                    other.reset(0x10cu32.into()).unwrap();
+                }
+                while conn.stats().frame_rx.reset_stream == before.frame_rx.reset_stream {
+                    tokio::task::yield_now().await;
+                }
+                let mut wire = first.to_vec();
+                wire.extend_from_slice(&response.read_to_end(512).await.unwrap());
+                crate::server::tests::assert_431(&wire);
+                if !reset_same_stream {
+                    assert_eq!(upload.stopped().await.unwrap(), Some(0u32.into()));
+                }
+            };
+            let (close, ()) = tokio::join!(serve, receive);
+            driver.abort();
+            assert!(!close);
+            assert_eq!(
+                conn.stats().frame_tx.stop_sending > before.frame_tx.stop_sending,
+                !reset_same_stream
+            );
+            assert_eq!(peer.stats().frame_rx.stop_sending > 0, !reset_same_stream);
+            let events = capture.events();
+            let mut ends = events
+                .iter()
+                .filter(|(_, event)| {
+                    event.stream_id == id && !matches!(event.event, Http3EventData::Frame { .. })
+                })
+                .map(|(_, event)| (event.direction, &event.event));
+            let end = ends.next().unwrap();
+            if reset_same_stream {
+                assert!(matches!(
+                    end,
+                    (
+                        Http3EventDirection::ClientToServer,
+                        Http3EventData::Reset { error_code: 0x10c }
+                    )
+                ));
+            } else {
+                assert!(matches!(
+                    end,
+                    (
+                        Http3EventDirection::ServerToClient,
+                        Http3EventData::StopSending { error_code: 0 }
+                    )
+                ));
+            }
+            assert!(ends.next().is_none());
+        }
+
         #[tokio::test]
         async fn goaway_is_recorded_only_after_the_control_write_completes() {
             for stop in [false, true] {
@@ -1445,26 +1571,10 @@ mod quic {
             use super::{
                 inspect::Http3EventData, Http3Capture, Http3Connection, InspectedConnection,
             };
-            use crate::server::tests::{test_acceptor, test_client_config};
 
-            let bind = "127.0.0.1:0".parse().unwrap();
-            let (acceptor, cert) = test_acceptor();
-            let server = super::bind(bind, acceptor.default_config(), 1, false).unwrap();
-            let client = quinn::Endpoint::client(bind).unwrap();
-            let mut config = test_client_config(cert);
-            // Permit only one unconsumed byte, so a GOAWAY cannot fit without a read.
-            let mut transport = quinn::TransportConfig::default();
-            transport.stream_receive_window(1u32.into());
-            config.transport_config(transport.into());
-            let connect = client
-                .connect_with(config, server.local_addr().unwrap(), "localhost")
-                .unwrap();
-            let (peer, conn) =
-                tokio::join!(connect, async { server.accept().await.unwrap().await });
-            let peer = peer.unwrap();
+            let (peer, conn) = flow_controlled_connection().await;
             let capture = Http3Capture::new();
-            let inspected =
-                InspectedConnection::new(h3_quinn::Connection::new(conn.unwrap()), capture.clone());
+            let inspected = InspectedConnection::new(conn, capture.clone());
             let mut builder = super::connection_builder();
             builder.send_grease(false);
             let (connection, mut control) = tokio::join!(builder.build(inspected), async {
@@ -1628,7 +1738,7 @@ mod tests {
         (analysis, body.len())
     }
 
-    async fn send_oversized_headers(transport: &quinn::Connection) -> (u64, usize) {
+    pub(super) fn oversized_headers(extra_fields: usize) -> Vec<u8> {
         // The h3 client refuses to exceed the advertised field section limit.
         let mut block = Vec::new();
         let large = "a".repeat(super::MAX_HEADER_LIST_SIZE);
@@ -1641,22 +1751,42 @@ mod tests {
         ];
         qpack::encode_stateless(&mut block, fields.into_iter().map(qpack::HeaderField::from))
             .unwrap();
+        // QPACK static index 29 (accept: */*) costs one byte on the wire, 41 decoded.
+        block.extend(std::iter::repeat_n(0xdd, extra_fields));
         let mut wire = vec![1];
         quinn::VarInt::try_from(block.len())
             .unwrap()
             .encode(&mut wire);
         wire.extend_from_slice(&block);
-        let (mut send, mut recv) = transport.open_bi().await.unwrap();
-        send.write_all(&wire).await.unwrap();
-        send.finish().unwrap();
-        let response = recv.read_to_end(1024).await.unwrap();
-        let frames = pingly::h3::parse_response_stream(&response).unwrap();
+        wire
+    }
+
+    pub(super) fn assert_431(response: &[u8]) -> usize {
+        let frames = pingly::h3::parse_response_stream(response).unwrap();
         let [pingly::h3::Frame::Headers(headers)] = frames.as_slice() else {
             panic!("unexpected rejection: {frames:?}");
         };
         assert_eq!(&*headers.headers[0].name, b":status");
         assert_eq!(&*headers.headers[0].value, b"431");
-        (send.id().into(), headers.length)
+        headers.length
+    }
+
+    async fn send_oversized_headers(
+        transport: &quinn::Connection,
+        extra_fields: usize,
+        finish: bool,
+    ) -> (u64, usize) {
+        let (mut send, mut recv) = transport.open_bi().await.unwrap();
+        send.write_all(&oversized_headers(extra_fields))
+            .await
+            .unwrap();
+        if finish {
+            send.finish().unwrap();
+        } else {
+            assert_eq!(send.stopped().await.unwrap(), Some(0u32.into()));
+        }
+        let response = recv.read_to_end(1024).await.unwrap();
+        (send.id().into(), assert_431(&response))
     }
 
     async fn run_http3_server_test() {
@@ -1712,7 +1842,8 @@ mod tests {
             .is_some_and(|events| !events.is_empty()));
         assert_eq!(analysis["http3"]["streams"][0]["path"], "/api/http3");
 
-        let (rejected_id, rejected_length) = send_oversized_headers(&transport_handle).await;
+        let (rejected_id, rejected_length) =
+            send_oversized_headers(&transport_handle, 0, true).await;
         // Both responses become visible in the next request's connection snapshot.
         let (history, _) = get_http3_analysis(
             &mut send_request,
@@ -1721,6 +1852,7 @@ mod tests {
         )
         .await;
         let events = history["http3"]["events"].as_array().unwrap();
+        assert_eq!(history["http3"]["capture_truncated"], false);
         let rejection = events
             .iter()
             .find(|event| {
@@ -1732,6 +1864,10 @@ mod tests {
         assert_eq!(rejection["headers"][0]["name"], ":status");
         assert_eq!(rejection["headers"][0]["value"], "431");
         assert_eq!(rejection["length"], rejected_length);
+        assert!(events.iter().any(|event| event["stream_id"] == rejected_id
+            && event["event_type"] == "StopSending"
+            && event["direction"] == "ServerToClient"
+            && event["error_code"] == 0));
         assert_eq!(
             history["http3"]["streams"][1]["server_payload_bytes"],
             rejected_length
@@ -1862,6 +1998,29 @@ mod tests {
             assert_eq!(stops.next().unwrap()["error_code"], code, "HTTP {status}");
             assert!(stops.next().is_none());
         }
+
+        // An open upload can exceed the 1 MiB decoded limit well before the byte budget.
+        let (id, _) = send_oversized_headers(&transport_handle, 26_000, false).await;
+        let (history, _) = get_http3_analysis(
+            &mut send_request,
+            server_addr.port(),
+            "/api/http3?connection=reuse",
+        )
+        .await;
+        let http3 = &history["http3"];
+        assert_eq!(http3["capture_truncated"], true);
+        let events = http3["events"].as_array().unwrap();
+        let mut rejected = events.iter().filter(|event| event["stream_id"] == id);
+        assert_eq!(rejected.next().unwrap()["headers"][0]["value"], "431");
+        let stop = rejected.next().unwrap();
+        assert_eq!(stop["event_type"], "StopSending");
+        assert_eq!(stop["direction"], "ServerToClient");
+        assert_eq!(stop["error_code"], 0);
+        assert!(rejected.next().is_none());
+        assert!(events
+            .iter()
+            .any(|event| event["stream_id"] == http3["current_stream_id"]
+                && event["frame_type"] == "Headers"));
 
         drop(send_request);
         handle.request_graceful_shutdown();
