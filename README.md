@@ -62,6 +62,11 @@ fields in `http3.headers`. Add `?connection=reuse` to include earlier streams on
 Match `http3.current_stream_id` to `http3.streams[].stream_id` even when several requests share
 a path. IDs above JavaScript's safe integer range are decimal strings.
 
+Pingly records upload FIN and reset events only when a read reports them. If a response
+ends before Pingly reads the entire upload, `client_ended` can remain false even if the
+client has stopped sending. Pingly does not infer a reset or a server `STOP_SENDING` from
+an unread upload. This alone does not set `capture_truncated`.
+
 `http3.capture_truncated` becomes true when a frame declares more than 1 MiB of payload,
 decoded request headers or trailers exceed 1 MiB, or the connection's 1 MiB or
 512-event limit causes an omission. Stream payload counts are then lower bounds, and the

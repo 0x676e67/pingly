@@ -3,8 +3,6 @@
 //! Request handlers reuse frames from the event log and retain fingerprint inputs separately
 //! when the timeline is full.
 
-mod bidi;
-
 use std::{
     collections::HashMap,
     sync::{
@@ -18,7 +16,7 @@ use std::{
 use bytes::{Buf, Bytes};
 use h3::quic::{
     BidiStream, Connection, ConnectionErrorIncoming, OpenStreams, RecvStream, SendStream,
-    SendStreamUnframed, StreamErrorIncoming, StreamId, WriteBuf,
+    StreamErrorIncoming, StreamId, WriteBuf,
 };
 use pingly::h3::{
     Frame, FrameType, HeadersFrame, Http3FrameError, Http3ParseError, Http3Parser, OpaqueFrame,
@@ -268,21 +266,14 @@ impl SettingsCapture {
     }
 }
 
-#[derive(Default)]
-struct RequestHeaders {
-    event: OnceLock<CapturedEvent>,
-    /// A reset code, or None for an unread upload stopped by Quinn on drop.
-    upload_end: OnceLock<Option<u64>>,
-}
-
 /// Shared first HEADERS frame captured from one request stream.
 #[derive(Clone)]
 pub(in crate::server) struct HeadersCapture {
     /// Stream whose events belong in a request-scoped analysis.
     pub(in crate::server) stream_id: u64,
 
-    /// Opening request HEADERS and the outcome of an early rejection.
-    inner: Arc<RequestHeaders>,
+    /// Opening request HEADERS.
+    event: Arc<OnceLock<CapturedEvent>>,
 
     /// Event storage that owns the indexed HEADERS frame.
     events: Http3EventCapture,
@@ -292,14 +283,14 @@ impl HeadersCapture {
     fn new(events: Http3EventCapture, stream_id: StreamId) -> Self {
         Self {
             stream_id: stream_id.into_inner(),
-            inner: Arc::default(),
+            event: Arc::new(OnceLock::new()),
             events,
         }
     }
 
     /// Returns the opening request HEADERS frame, when available.
     pub(in crate::server) fn get(&self) -> Option<&HeadersFrame> {
-        match self.inner.event.get()?.resolve(&self.events)? {
+        match self.event.get()?.resolve(&self.events)? {
             Http3EventData::Frame {
                 frame: Frame::Headers(frame),
             } => Some(frame),
@@ -308,7 +299,7 @@ impl HeadersCapture {
     }
 
     fn set(&self, event: CapturedEvent) {
-        let _ = self.inner.event.set(event);
+        let _ = self.event.set(event);
     }
 }
 
@@ -394,7 +385,7 @@ impl Http3Capture {
         !self.is_active() || self.inner.budget.headers_omitted.load(Ordering::Relaxed)
     }
 
-    /// h3 writes a 431 before dropping the unread request. Record its stream-specific outcome.
+    /// h3 writes a 431 and drops the stream without reporting how the upload ended.
     pub(super) fn record_header_rejection(
         &self,
         stream_id: StreamId,
@@ -416,22 +407,6 @@ impl Http3Capture {
             Http3StreamKind::Request,
             Http3EventData::Finished,
         );
-        if let Some(end) = request
-            .as_ref()
-            .and_then(|request| request.inner.upload_end.get())
-        {
-            let (direction, event) = match *end {
-                Some(error_code) => (
-                    Http3EventDirection::ClientToServer,
-                    Http3EventData::Reset { error_code },
-                ),
-                None => (
-                    Http3EventDirection::ServerToClient,
-                    Http3EventData::StopSending { error_code: 0 },
-                ),
-            };
-            self.record_state(direction, stream_id, Http3StreamKind::Request, event);
-        }
     }
 
     /// Records a response frame after its complete write to QUIC.
@@ -551,9 +526,6 @@ struct StreamRecorder {
 
     /// HTTP/3 role of the stream.
     stream_kind: Http3StreamKind,
-
-    /// Prevents duplicate FIN events when a future is polled again after completion.
-    finished: bool,
 }
 
 impl StreamRecorder {
@@ -568,7 +540,6 @@ impl StreamRecorder {
             direction,
             stream_id,
             stream_kind,
-            finished: false,
         }
     }
 
@@ -577,24 +548,9 @@ impl StreamRecorder {
             .record_frame(self.direction, self.stream_id, self.stream_kind, frame)
     }
 
-    fn record(&self, event: Http3EventData) {
+    fn record_end(&self, direction: Http3EventDirection, event: Http3EventData) {
         self.capture
-            .record_state(self.direction, self.stream_id, self.stream_kind, event);
-    }
-
-    fn finish(&mut self) {
-        if !self.finished {
-            self.record(Http3EventData::Finished);
-            self.finished = true;
-        }
-    }
-
-    fn terminate(&mut self, direction: Http3EventDirection, event: Http3EventData) {
-        if !self.finished {
-            self.capture
-                .record_state(direction, self.stream_id, self.stream_kind, event);
-            self.finished = true;
-        }
+            .record_state(direction, self.stream_id, self.stream_kind, event);
     }
 }
 
@@ -624,7 +580,7 @@ pub(in crate::server) struct CaptureParser {
     /// Parser disabled after malformed, ignored, or over-limit input.
     active: Option<ActiveCapture>,
 
-    /// Recorder retained after parsing stops so QUIC FIN remains visible.
+    /// Retained after parsing stops and taken on the first terminal event.
     recorder: Option<StreamRecorder>,
 }
 
@@ -771,159 +727,120 @@ impl CaptureParser {
                 }
             }
         }
-        if let Some(recorder) = &mut self.recorder {
-            recorder.finish();
+        if let Some(recorder) = self.recorder.take() {
+            recorder.record_end(recorder.direction, Http3EventData::Finished);
         }
     }
 
-    fn terminate_with_direction(&mut self, direction: Http3EventDirection, event: Http3EventData) {
-        if let Some(recorder) = &mut self.recorder {
-            recorder.terminate(direction, event);
+    fn terminate(&mut self, direction: Http3EventDirection, event: Http3EventData) {
+        if let Some(recorder) = self.recorder.take() {
+            recorder.record_end(direction, event);
         }
     }
 }
 
-/// H3 QUIC connection wrapper that observes decrypted incoming stream bytes.
-pub(super) struct InspectedConnection {
-    /// h3-quinn handles control and other unidirectional streams.
-    inner: h3_quinn::Connection,
-    transport: quinn::Connection,
-    incoming: bidi::Streams,
-    opening: Option<bidi::Streams>,
-
-    /// Shared destination for control and request stream captures.
+/// Shares one capture between the h3-quinn connection and its stream opener.
+pub(super) struct InspectedConnection<C = h3_quinn::Connection> {
+    inner: C,
     capture: Http3Capture,
 }
 
 impl InspectedConnection {
-    /// Wraps a Quinn-backed H3 connection with shared capture state.
     pub(super) fn new(transport: quinn::Connection, capture: Http3Capture) -> Self {
         Self {
-            inner: h3_quinn::Connection::new(transport.clone()),
-            incoming: bidi::incoming(transport.clone()),
-            opening: None,
-            transport,
+            inner: h3_quinn::Connection::new(transport),
             capture,
         }
     }
 }
 
-impl<B> Connection<B> for InspectedConnection
-where
-    B: Buf,
-{
-    type RecvStream = InspectedRecvStream<h3_quinn::RecvStream>;
-    type OpenStreams = Self;
+impl<B: Buf> Connection<B> for InspectedConnection {
+    type RecvStream = InspectedRecvStream;
+    type OpenStreams = InspectedConnection<h3_quinn::OpenStreams>;
 
     fn poll_accept_recv(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
-        match Connection::<B>::poll_accept_recv(&mut self.inner, cx) {
-            Poll::Ready(Ok(stream)) => {
-                let stream_id = RecvStream::recv_id(&stream);
-                Poll::Ready(Ok(InspectedRecvStream {
-                    inner: stream,
-                    read: ReadState::Idle,
-                    capture: CaptureParser::control(
-                        self.capture.clone(),
-                        Http3EventDirection::ClientToServer,
-                        stream_id,
-                        Some(self.capture.settings()),
-                    ),
-                    _request_capture: None,
-                }))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
+        let stream = ready!(Connection::<B>::poll_accept_recv(&mut self.inner, cx))?;
+        let stream_id = stream.recv_id();
+        Poll::Ready(Ok(InspectedRecvStream {
+            inner: stream,
+            capture: CaptureParser::control(
+                self.capture.clone(),
+                Http3EventDirection::ClientToServer,
+                stream_id,
+                Some(self.capture.settings()),
+            ),
+            _request_capture: None,
+        }))
     }
 
     fn poll_accept_bidi(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
-        let (id, send, recv) = ready!(bidi::poll_streams(&mut self.incoming, cx))?;
-        let request = self.capture.register_request(id);
-        Poll::Ready(Ok(InspectedBidiStream::new(
-            id,
-            send,
-            recv,
-            &self.capture,
-            request,
-        )))
+        let stream = ready!(Connection::<B>::poll_accept_bidi(&mut self.inner, cx))?;
+        let request = self.capture.register_request(stream.recv_id());
+        Poll::Ready(Ok(InspectedBidiStream::new(stream, &self.capture, request)))
     }
 
     fn opener(&self) -> Self::OpenStreams {
-        Self::new(self.transport.clone(), self.capture.clone())
+        InspectedConnection {
+            inner: Connection::<B>::opener(&self.inner),
+            capture: self.capture.clone(),
+        }
     }
 }
 
-impl<B> OpenStreams<B> for InspectedConnection
+impl<B, C> OpenStreams<B> for InspectedConnection<C>
 where
     B: Buf,
+    C: OpenStreams<B, BidiStream = h3_quinn::BidiStream<B>, SendStream = h3_quinn::SendStream<B>>,
 {
     type BidiStream = InspectedBidiStream<B>;
-    type SendStream = InspectedSendStream<h3_quinn::SendStream<B>>;
+    type SendStream = InspectedSendStream<B>;
 
     fn poll_open_bidi(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
-        let opening = self
-            .opening
-            .get_or_insert_with(|| bidi::opening(self.transport.clone()));
-        let (id, send, recv) =
-            ready!(bidi::poll_streams(opening, cx)).map_err(|connection_error| {
-                StreamErrorIncoming::ConnectionErrorIncoming { connection_error }
-            })?;
-        Poll::Ready(Ok(InspectedBidiStream::new(
-            id,
-            send,
-            recv,
-            &self.capture,
-            None,
-        )))
+        let stream = ready!(self.inner.poll_open_bidi(cx))?;
+        Poll::Ready(Ok(InspectedBidiStream::new(stream, &self.capture, None)))
     }
 
     fn poll_open_send(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
-        match OpenStreams::<B>::poll_open_send(&mut self.inner, cx) {
-            Poll::Ready(Ok(stream)) => {
-                let stream_id = SendStream::send_id(&stream);
-                Poll::Ready(Ok(InspectedSendStream {
-                    inner: stream,
-                    capture: CaptureParser::control(
-                        self.capture.clone(),
-                        Http3EventDirection::ServerToClient,
-                        stream_id,
-                        None,
-                    ),
-                    pending: None,
-                }))
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
+        let stream = ready!(self.inner.poll_open_send(cx))?;
+        let stream_id = stream.send_id();
+        Poll::Ready(Ok(InspectedSendStream {
+            inner: stream,
+            capture: CaptureParser::control(
+                self.capture.clone(),
+                Http3EventDirection::ServerToClient,
+                stream_id,
+                None,
+            ),
+            pending: None,
+        }))
     }
 
     fn close(&mut self, code: h3::error::Code, reason: &[u8]) {
-        OpenStreams::<B>::close(&mut self.inner, code, reason);
+        self.inner.close(code, reason);
     }
 }
 
-/// Both adapters queue writes in `send_data` and flush in `poll_ready` or `poll_finish`.
+/// h3-quinn queues writes in `send_data` and flushes in `poll_ready` or `poll_finish`.
 enum PendingWrite {
     Control(Box<[u8]>),
     Grease(OpaqueFrame),
 }
 
 /// Send half that observes control frames, response GREASE, and QUIC stream state.
-pub(super) struct InspectedSendStream<S> {
-    /// Underlying Quinn send stream.
-    inner: S,
+pub(super) struct InspectedSendStream<B: Buf> {
+    inner: h3_quinn::SendStream<B>,
 
     /// Control-stream parser or request-stream state recorder.
     capture: CaptureParser,
@@ -931,39 +848,35 @@ pub(super) struct InspectedSendStream<S> {
     pending: Option<PendingWrite>,
 }
 
-impl<S> InspectedSendStream<S> {
-    fn record_write(&mut self) {
-        match self.pending.take() {
-            Some(PendingWrite::Control(bytes)) => self.capture.inspect(&bytes),
-            Some(PendingWrite::Grease(grease)) => {
+impl<B: Buf> InspectedSendStream<B> {
+    fn record_write(&mut self, result: &Result<(), StreamErrorIncoming>) {
+        match (result, self.pending.take()) {
+            (Ok(()), Some(PendingWrite::Control(bytes))) => self.capture.inspect(&bytes),
+            (Ok(()), Some(PendingWrite::Grease(grease))) => {
                 if let Some(recorder) = &self.capture.recorder {
                     recorder
                         .capture
                         .record_server_frame(recorder.stream_id, Frame::Opaque(grease));
                 }
             }
-            None => {}
+            (Err(StreamErrorIncoming::StreamTerminated { error_code }), _) => {
+                self.capture.terminate(
+                    Http3EventDirection::ClientToServer,
+                    Http3EventData::StopSending {
+                        error_code: *error_code,
+                    },
+                );
+            }
+            _ => {}
         }
     }
 }
 
-impl<B, S: SendStream<B>> SendStream<B> for InspectedSendStream<S>
-where
-    B: Buf,
-{
+impl<B: Buf> SendStream<B> for InspectedSendStream<B> {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        match SendStream::poll_ready(&mut self.inner, cx) {
-            Poll::Ready(Ok(())) => {
-                self.record_write();
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => {
-                self.pending = None;
-                record_send_termination(&mut self.capture, &error);
-                Poll::Ready(Err(error))
-            }
-            Poll::Pending => Poll::Pending,
-        }
+        let result = ready!(self.inner.poll_ready(cx));
+        self.record_write(&result);
+        Poll::Ready(result)
     }
 
     fn send_data<D: Into<WriteBuf<B>>>(&mut self, data: D) -> Result<(), StreamErrorIncoming> {
@@ -980,53 +893,33 @@ where
             Some(_) if self.capture.active.is_some() => Some(PendingWrite::Control(chunk.into())),
             _ => None,
         };
-        SendStream::send_data(&mut self.inner, data)?;
+        self.inner.send_data(data)?;
         self.pending = pending;
         Ok(())
     }
 
     fn poll_finish(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
-        match SendStream::poll_finish(&mut self.inner, cx) {
-            Poll::Ready(Ok(())) => {
-                self.record_write();
-                self.capture.finish();
-                Poll::Ready(Ok(()))
-            }
-            Poll::Ready(Err(error)) => {
-                self.pending = None;
-                record_send_termination(&mut self.capture, &error);
-                Poll::Ready(Err(error))
-            }
-            result => result,
+        let result = ready!(self.inner.poll_finish(cx));
+        self.record_write(&result);
+        if result.is_ok() {
+            self.capture.finish();
         }
+        Poll::Ready(result)
     }
 
     fn reset(&mut self, reset_code: u64) {
         self.pending = None;
-        self.capture.terminate_with_direction(
+        self.capture.terminate(
             Http3EventDirection::ServerToClient,
             Http3EventData::Reset {
                 error_code: reset_code,
             },
         );
-        SendStream::reset(&mut self.inner, reset_code);
+        self.inner.reset(reset_code);
     }
 
     fn send_id(&self) -> StreamId {
-        SendStream::send_id(&self.inner)
-    }
-}
-
-impl<B, S: SendStreamUnframed<B>> SendStreamUnframed<B> for InspectedSendStream<S>
-where
-    B: Buf,
-{
-    fn poll_send<D: Buf>(
-        &mut self,
-        cx: &mut Context<'_>,
-        buffer: &mut D,
-    ) -> Poll<Result<usize, StreamErrorIncoming>> {
-        SendStreamUnframed::poll_send(&mut self.inner, cx, buffer)
+        self.inner.send_id()
     }
 }
 
@@ -1051,62 +944,40 @@ fn response_grease(mut chunk: &[u8]) -> Option<OpaqueFrame> {
     })
 }
 
-/// Bidirectional H3 stream that uses the same capture paths before and after splitting.
-pub(super) struct InspectedBidiStream<B>
-where
-    B: Buf,
-{
-    send: InspectedSendStream<bidi::Response<B>>,
-    recv: InspectedRecvStream<bidi::Upload>,
+/// Keep h3-quinn's native halves in their original drop order.
+pub(super) struct InspectedBidiStream<B: Buf> {
+    send: InspectedSendStream<B>,
+    recv: InspectedRecvStream,
 }
 
 impl<B: Buf> InspectedBidiStream<B> {
     fn new(
-        id: StreamId,
-        send: quinn::SendStream,
-        recv: quinn::RecvStream,
+        stream: h3_quinn::BidiStream<B>,
         capture: &Http3Capture,
         request: Option<(HeadersCapture, RequestCaptureGuard)>,
     ) -> Self {
-        let (recv_capture, send_capture, headers, guard) = match request {
-            Some((headers, guard)) => {
-                let upload = headers.inner.clone();
-                (
-                    CaptureParser::request(capture.clone(), id, headers),
-                    CaptureParser::state_only(StreamRecorder::new(
-                        capture.clone(),
-                        Http3EventDirection::ServerToClient,
-                        id,
-                        Http3StreamKind::Request,
-                    )),
-                    Some(upload),
-                    Some(guard),
-                )
-            }
-            None => (
-                CaptureParser::disabled(),
-                CaptureParser::disabled(),
-                None,
-                None,
+        let (send, recv) = stream.split();
+        let (recv_capture, send_capture, guard) = match request {
+            Some((headers, guard)) => (
+                CaptureParser::request(capture.clone(), recv.recv_id(), headers),
+                CaptureParser::state_only(StreamRecorder::new(
+                    capture.clone(),
+                    Http3EventDirection::ServerToClient,
+                    send.send_id(),
+                    Http3StreamKind::Request,
+                )),
+                Some(guard),
             ),
+            None => (CaptureParser::disabled(), CaptureParser::disabled(), None),
         };
         Self {
             send: InspectedSendStream {
-                inner: bidi::Response {
-                    id,
-                    stream: send,
-                    writing: None,
-                },
+                inner: send,
                 capture: send_capture,
                 pending: None,
             },
             recv: InspectedRecvStream {
-                inner: bidi::Upload {
-                    id,
-                    stream: recv,
-                    headers,
-                },
-                read: ReadState::Idle,
+                inner: recv,
                 capture: recv_capture,
                 _request_capture: guard,
             },
@@ -1114,10 +985,7 @@ impl<B: Buf> InspectedBidiStream<B> {
     }
 }
 
-impl<B> RecvStream for InspectedBidiStream<B>
-where
-    B: Buf,
-{
+impl<B: Buf> RecvStream for InspectedBidiStream<B> {
     type Buf = Bytes;
 
     fn poll_data(
@@ -1136,10 +1004,7 @@ where
     }
 }
 
-impl<B> SendStream<B> for InspectedBidiStream<B>
-where
-    B: Buf,
-{
+impl<B: Buf> SendStream<B> for InspectedBidiStream<B> {
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         self.send.poll_ready(cx)
     }
@@ -1161,92 +1026,28 @@ where
     }
 }
 
-impl<B> SendStreamUnframed<B> for InspectedBidiStream<B>
-where
-    B: Buf,
-{
-    fn poll_send<D: Buf>(
-        &mut self,
-        cx: &mut Context<'_>,
-        buffer: &mut D,
-    ) -> Poll<Result<usize, StreamErrorIncoming>> {
-        self.send.poll_send(cx, buffer)
-    }
-}
-
-impl<B> BidiStream<B> for InspectedBidiStream<B>
-where
-    B: Buf,
-{
-    type SendStream = InspectedSendStream<bidi::Response<B>>;
-    type RecvStream = InspectedRecvStream<bidi::Upload>;
-
-    fn split(self) -> (Self::SendStream, Self::RecvStream) {
-        (self.send, self.recv)
-    }
-}
-
-/// Match h3-quinn's deferred stop while a read is pending.
-enum ReadState {
-    Idle,
-    Pending,
-    StopPending(u64),
-}
-
-/// Receive half that observes decrypted H3 bytes before forwarding them.
-pub(super) struct InspectedRecvStream<S> {
-    /// Underlying Quinn receive stream.
-    inner: S,
-
-    read: ReadState,
-
-    /// Incremental parser assigned before the stream was split.
+/// Observes only the bytes and stream state returned by h3-quinn.
+pub(super) struct InspectedRecvStream {
+    inner: h3_quinn::RecvStream,
     capture: CaptureParser,
 
     /// Removes an unfinished request capture when this stream is dropped.
     _request_capture: Option<RequestCaptureGuard>,
 }
 
-impl<S> InspectedRecvStream<S> {
-    fn record_stop(&mut self, error_code: u64) {
-        self.capture.terminate_with_direction(
-            Http3EventDirection::ServerToClient,
-            Http3EventData::StopSending { error_code },
-        );
-    }
-}
-
-impl<S> Drop for InspectedRecvStream<S> {
-    fn drop(&mut self) {
-        if let ReadState::StopPending(_) = self.read {
-            // Cancelling the pending read leaves the implicit stop to Quinn.
-            self.record_stop(0);
-        }
-    }
-}
-
-impl<S: RecvStream<Buf = Bytes>> RecvStream for InspectedRecvStream<S> {
+impl RecvStream for InspectedRecvStream {
     type Buf = Bytes;
 
     fn poll_data(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        let Poll::Ready(result) = self.inner.poll_data(cx) else {
-            if matches!(self.read, ReadState::Idle) {
-                self.read = ReadState::Pending;
-            }
-            return Poll::Pending;
-        };
-
-        if let ReadState::StopPending(code) = self.read {
-            self.inner.stop_sending(code);
-        }
+        let result = ready!(self.inner.poll_data(cx));
         match &result {
             Ok(Some(bytes)) => self.capture.inspect(bytes),
             Ok(None) => self.capture.finish(),
             Err(StreamErrorIncoming::StreamTerminated { error_code }) => {
-                self.capture.terminate_with_direction(
+                self.capture.terminate(
                     Http3EventDirection::ClientToServer,
                     Http3EventData::Reset {
                         error_code: *error_code,
@@ -1255,36 +1056,16 @@ impl<S: RecvStream<Buf = Bytes>> RecvStream for InspectedRecvStream<S> {
             }
             Err(_) => {}
         }
-        if let ReadState::StopPending(code) = self.read {
-            self.record_stop(code);
-        }
-        self.read = ReadState::Idle;
         Poll::Ready(result)
     }
 
     fn stop_sending(&mut self, error_code: u64) {
-        match self.read {
-            ReadState::Idle => {
-                self.inner.stop_sending(error_code);
-                self.record_stop(error_code);
-            }
-            _ => self.read = ReadState::StopPending(error_code),
-        }
+        // h3-quinn may defer the stop and does not report whether it sent STOP_SENDING.
+        self.inner.stop_sending(error_code);
     }
 
     fn recv_id(&self) -> StreamId {
-        RecvStream::recv_id(&self.inner)
-    }
-}
-
-fn record_send_termination(capture: &mut CaptureParser, error: &StreamErrorIncoming) {
-    if let StreamErrorIncoming::StreamTerminated { error_code } = error {
-        capture.terminate_with_direction(
-            Http3EventDirection::ClientToServer,
-            Http3EventData::StopSending {
-                error_code: *error_code,
-            },
-        );
+        self.inner.recv_id()
     }
 }
 
@@ -1381,7 +1162,7 @@ mod tests {
         let first = StreamId::try_from(0).unwrap();
         let removed = capture.take_headers(first).unwrap();
         let (replacement, replacement_guard) = capture.register_request(next).unwrap();
-        assert!(!Arc::ptr_eq(&removed.inner, &replacement.inner));
+        assert!(!Arc::ptr_eq(&removed.event, &replacement.event));
 
         drop(replacement_guard);
         drop(guards);

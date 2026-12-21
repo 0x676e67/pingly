@@ -1452,18 +1452,15 @@ mod quic {
         }
 
         enum Cancellation {
-            Upload,
+            BufferedUpload,
+            TimedOutUpload,
             OtherUpload,
             Response,
         }
 
         #[tokio::test]
         async fn automatic_431_finishes_only_after_a_complete_write() {
-            for cancel in [
-                Cancellation::Response,
-                Cancellation::Upload,
-                Cancellation::OtherUpload,
-            ] {
+            for cancel in [Cancellation::Response, Cancellation::OtherUpload] {
                 super::timeout(
                     super::Duration::from_secs(5),
                     cancel_during_rejection(cancel),
@@ -1471,6 +1468,26 @@ mod quic {
                 .await
                 .unwrap();
             }
+        }
+
+        #[tokio::test]
+        async fn reset_during_431_preserves_connection_flow_control() {
+            super::timeout(
+                super::Duration::from_secs(5),
+                cancel_during_rejection(Cancellation::BufferedUpload),
+            )
+            .await
+            .expect("expected MAX_DATA after dropping the reset upload");
+        }
+
+        #[tokio::test]
+        async fn reset_during_408_does_not_imply_stop_sending() {
+            super::timeout(
+                super::routes::REQUEST_BODY_READ_TIMEOUT + super::Duration::from_secs(5),
+                cancel_during_rejection(Cancellation::TimedOutUpload),
+            )
+            .await
+            .unwrap();
         }
 
         async fn cancel_during_rejection(cancel: Cancellation) {
@@ -1482,6 +1499,27 @@ mod quic {
             };
 
             let (peer, conn) = flow_controlled_connection().await;
+            let check_credit = matches!(cancel, Cancellation::BufferedUpload);
+            if check_credit {
+                // Prime Quinn's 128 KiB MAX_DATA threshold. With 24 KiB left unread below,
+                // native stream drop crosses it, but consuming the reset first does not.
+                const PRIME_BYTES: usize = 88 * 1024;
+                let mut prime = peer.open_uni().await.unwrap();
+                let send = async {
+                    prime.write_all(&vec![0; PRIME_BYTES]).await.unwrap();
+                    prime.finish().unwrap();
+                };
+                let drain = async {
+                    conn.accept_uni()
+                        .await
+                        .unwrap()
+                        .read_to_end(PRIME_BYTES)
+                        .await
+                        .unwrap()
+                };
+                let ((), bytes) = tokio::join!(send, drain);
+                assert_eq!(bytes.len(), PRIME_BYTES);
+            }
             // A discarded GREASE stream would contribute an unrelated STOP_SENDING.
             let (mut driver, _requests) = h3::client::builder()
                 .send_grease(false)
@@ -1496,10 +1534,13 @@ mod quic {
 
             let (mut upload, mut response) = peer.open_bi().await.unwrap();
             let id = u64::from(upload.id());
-            upload
-                .write_all(&crate::server::tests::oversized_headers(0))
-                .await
-                .unwrap();
+            let timed_out = matches!(cancel, Cancellation::TimedOutUpload);
+            let request = if timed_out {
+                crate::server::tests::post_headers(1)
+            } else {
+                crate::server::tests::oversized_headers(0)
+            };
+            upload.write_all(&request).await.unwrap();
             let resolver = h3.accept().await.unwrap().unwrap();
             let before = conn.stats();
             let serve = super::serve_request_inner(
@@ -1510,14 +1551,20 @@ mod quic {
                 None,
                 false,
             );
-            let reset_same_stream = matches!(cancel, Cancellation::Upload);
+            let reset_same_stream = check_credit || timed_out;
             let receive = async {
-                // Cancel while the automatic 431 is blocked by the one-byte receive window.
+                // Cancel while the response is blocked by the one-byte receive window.
                 let mut first = [0];
                 response.read_exact(&mut first).await.unwrap();
                 if matches!(cancel, Cancellation::Response) {
                     response.stop(0x10cu32.into()).unwrap();
                     return;
+                }
+                if check_credit {
+                    // A 4 KiB send window forces at least 20 KiB to be ACKed before reset.
+                    peer.set_send_window(4 * 1024);
+                    upload.write_all(&vec![0; 24 * 1024]).await.unwrap();
+                    assert_eq!(conn.stats().frame_tx.max_data, 0);
                 }
                 if reset_same_stream {
                     upload.reset(0x10cu32.into()).unwrap();
@@ -1530,7 +1577,10 @@ mod quic {
                 }
                 let mut wire = first.to_vec();
                 wire.extend_from_slice(&response.read_to_end(512).await.unwrap());
-                crate::server::tests::assert_431(&wire);
+                crate::server::tests::assert_rejection(
+                    &wire,
+                    if timed_out { "408" } else { "431" },
+                );
                 if !reset_same_stream {
                     assert_eq!(upload.stopped().await.unwrap(), Some(0u32.into()));
                 }
@@ -1538,6 +1588,13 @@ mod quic {
             let (close, ()) = tokio::join!(serve, receive);
             driver.abort();
             assert!(!close);
+            if check_credit {
+                while peer.stats().frame_rx.max_data == 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(conn.stats().frame_tx.max_data > 0);
+            }
+            assert!(!capture.is_truncated());
             let events = capture.events();
             if matches!(cancel, Cancellation::Response) {
                 let mut response = events.iter().filter(|(_, event)| {
@@ -1572,25 +1629,45 @@ mod quic {
                     Http3EventData::Finished
                 ))
             ));
-            let end = ends.next().unwrap();
-            if reset_same_stream {
-                assert!(matches!(
-                    end,
-                    (
-                        Http3EventDirection::ClientToServer,
-                        Http3EventData::Reset { error_code: 0x10c }
-                    )
-                ));
-            } else {
-                assert!(matches!(
-                    end,
-                    (
-                        Http3EventDirection::ServerToClient,
-                        Http3EventData::StopSending { error_code: 0 }
-                    )
-                ));
-            }
-            assert!(ends.next().is_none());
+            // Neither dropping an unread upload nor requesting a stop confirms its outcome.
+            assert_eq!(ends.count(), 0, "unexpected upload termination");
+        }
+
+        #[tokio::test]
+        async fn upload_reset_returned_by_poll_data_is_recorded() {
+            use std::future::poll_fn;
+
+            use h3::quic::{Connection, RecvStream, StreamErrorIncoming};
+
+            use super::{
+                inspect::{Http3EventData, Http3EventDirection},
+                Http3Capture, InspectedConnection,
+            };
+
+            let (peer, conn) = flow_controlled_connection().await;
+            let capture = Http3Capture::new();
+            let mut inspected = InspectedConnection::new(conn, capture.clone());
+            let (mut upload, _response) = peer.open_bi().await.unwrap();
+            upload.reset(0x10cu32.into()).unwrap();
+            let mut stream =
+                poll_fn(|cx| Connection::<bytes::Bytes>::poll_accept_bidi(&mut inspected, cx))
+                    .await
+                    .unwrap();
+            assert!(matches!(
+                poll_fn(|cx| stream.poll_data(cx)).await,
+                Err(StreamErrorIncoming::StreamTerminated { error_code: 0x10c })
+            ));
+            // A later stop must not create a second event for the same upload.
+            stream.stop_sending(0);
+            let events = capture.events();
+            assert_eq!(events.count(), 1);
+            let reset = events.get(0).unwrap();
+            assert_eq!(reset.stream_id, u64::from(upload.id()));
+            assert_eq!(reset.direction, Http3EventDirection::ClientToServer);
+            assert!(matches!(
+                reset.event,
+                Http3EventData::Reset { error_code: 0x10c }
+            ));
         }
 
         #[tokio::test]
@@ -1798,13 +1875,36 @@ mod tests {
         wire
     }
 
-    pub(super) fn assert_431(response: &[u8]) -> usize {
+    pub(super) fn post_headers(length: usize) -> Vec<u8> {
+        let length = length.to_string();
+        let fields = [
+            (":method", "POST"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", "/api/http3"),
+            ("content-length", length.as_str()),
+        ];
+        let mut block = Vec::new();
+        qpack::encode_stateless(&mut block, fields.into_iter().map(qpack::HeaderField::from))
+            .unwrap();
+        let mut request = vec![1];
+        quinn::VarInt::try_from(block.len())
+            .unwrap()
+            .encode(&mut request);
+        request.extend_from_slice(&block);
+        request
+    }
+
+    pub(super) fn assert_rejection(response: &[u8], status: &str) -> usize {
         let frames = pingly::h3::parse_response_stream(response).unwrap();
-        let [pingly::h3::Frame::Headers(headers)] = frames.as_slice() else {
+        if status == "431" {
+            assert_eq!(frames.len(), 1);
+        }
+        let pingly::h3::Frame::Headers(headers) = &frames[0] else {
             panic!("unexpected rejection: {frames:?}");
         };
         assert_eq!(&*headers.headers[0].name, b":status");
-        assert_eq!(&*headers.headers[0].value, b"431");
+        assert_eq!(&*headers.headers[0].value, status.as_bytes());
         headers.length
     }
 
@@ -1823,7 +1923,7 @@ mod tests {
             assert_eq!(send.stopped().await.unwrap(), Some(0u32.into()));
         }
         let response = recv.read_to_end(1024).await.unwrap();
-        (send.id().into(), assert_431(&response))
+        (send.id().into(), assert_rejection(&response, "431"))
     }
 
     async fn run_http3_server_test() {
@@ -1901,10 +2001,7 @@ mod tests {
         assert_eq!(rejection["headers"][0]["name"], ":status");
         assert_eq!(rejection["headers"][0]["value"], "431");
         assert_eq!(rejection["length"], rejected_length);
-        assert!(events.iter().any(|event| event["stream_id"] == rejected_id
-            && event["event_type"] == "StopSending"
-            && event["direction"] == "ServerToClient"
-            && event["error_code"] == 0));
+        assert_eq!(history["http3"]["streams"][1]["client_ended"], false);
         assert_eq!(
             history["http3"]["streams"][1]["server_payload_bytes"],
             rejected_length
@@ -1913,11 +2010,7 @@ mod tests {
 
         let response = events
             .iter()
-            .filter(|event| {
-                event["stream_id"] == 0
-                    && event["direction"] == "ServerToClient"
-                    && event["event_type"] != "StopSending"
-            })
+            .filter(|event| event["stream_id"] == 0 && event["direction"] == "ServerToClient")
             .collect::<Vec<_>>();
         let [headers, data, grease, fin] = response.as_slice() else {
             panic!("unexpected first response events: {response:?}");
@@ -1989,33 +2082,11 @@ mod tests {
         ] {
             let (mut upload, mut response) = transport_handle.open_bi().await.unwrap();
             let stream_id = u64::from(upload.id());
-            let length = length.to_string();
-            let fields = [
-                (":method", "POST"),
-                (":scheme", "https"),
-                (":authority", "localhost"),
-                (":path", "/api/http3"),
-                ("content-length", length.as_str()),
-            ];
-            let mut block = Vec::new();
-            qpack::encode_stateless(&mut block, fields.into_iter().map(qpack::HeaderField::from))
-                .unwrap();
-            let mut request = vec![1];
-            quinn_proto::coding::Codec::encode(
-                &quinn::VarInt::try_from(block.len()).unwrap(),
-                &mut request,
-            );
-            request.extend_from_slice(&block);
-            upload.write_all(&request).await.unwrap();
+            upload.write_all(&post_headers(length)).await.unwrap();
             let code = upload.stopped().await.unwrap().unwrap().into_inner();
             assert_eq!(code, expected_code, "HTTP {status}");
             let bytes = response.read_to_end(4096).await.unwrap();
-            let frames = pingly::h3::parse_response_stream(&bytes).unwrap();
-            let pingly::h3::Frame::Headers(headers) = &frames[0] else {
-                panic!("missing rejection headers");
-            };
-            assert_eq!(headers.headers[0].name.as_ref(), b":status");
-            assert_eq!(headers.headers[0].value.as_ref(), status.as_bytes());
+            assert_rejection(&bytes, status);
             drop(upload);
 
             let (history, _) = get_http3_analysis(
@@ -2024,17 +2095,16 @@ mod tests {
                 "/api/http3?connection=reuse",
             )
             .await;
-            let mut stops = history["http3"]["events"]
+            let http3 = &history["http3"];
+            assert_eq!(http3["capture_truncated"], false);
+            let stream = http3["streams"]
                 .as_array()
                 .unwrap()
                 .iter()
-                .filter(|event| {
-                    event["stream_id"] == stream_id
-                        && event["event_type"] == "StopSending"
-                        && event["direction"] == "ServerToClient"
-                });
-            assert_eq!(stops.next().unwrap()["error_code"], code, "HTTP {status}");
-            assert!(stops.next().is_none());
+                .find(|stream| stream["stream_id"] == stream_id)
+                .unwrap();
+            assert_eq!(stream["client_ended"], false, "HTTP {status}");
+            assert_eq!(stream["server_ended"], true, "HTTP {status}");
         }
 
         // An open upload can exceed the 1 MiB decoded limit well before the byte budget.
@@ -2053,10 +2123,6 @@ mod tests {
         let fin = rejected.next().unwrap();
         assert_eq!(fin["event_type"], "Finished");
         assert_eq!(fin["direction"], "ServerToClient");
-        let stop = rejected.next().unwrap();
-        assert_eq!(stop["event_type"], "StopSending");
-        assert_eq!(stop["direction"], "ServerToClient");
-        assert_eq!(stop["error_code"], 0);
         assert!(rejected.next().is_none());
         assert!(events
             .iter()
