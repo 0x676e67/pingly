@@ -19,7 +19,8 @@ use h3::quic::{
     SendStreamUnframed, StreamErrorIncoming, StreamId, WriteBuf,
 };
 use pingly::h3::{
-    Frame, FrameType, HeadersFrame, Http3Parser, OpaqueFrame, SettingsFrame, StreamTypeName,
+    Frame, FrameType, HeadersFrame, Http3ParseError, Http3Parser, OpaqueFrame, SettingsFrame,
+    StreamTypeName,
 };
 use quinn_proto::{coding::Codec, VarInt};
 use serde::{Serialize, Serializer};
@@ -168,7 +169,7 @@ impl Http3CaptureBudget {
             0
         };
         if accepted < requested {
-            self.truncated.store(true, Ordering::Relaxed);
+            self.mark_truncated();
         }
         accepted
     }
@@ -177,8 +178,12 @@ impl Http3CaptureBudget {
         if reserve_bounded(&self.events, 1, HTTP3_CAPTURE_MAX_EVENTS) == 1 {
             return true;
         }
-        self.truncated.store(true, Ordering::Relaxed);
+        self.mark_truncated();
         false
+    }
+
+    fn mark_truncated(&self) {
+        self.truncated.store(true, Ordering::Relaxed);
     }
 }
 
@@ -672,6 +677,9 @@ impl CaptureParser {
         }
 
         if let Err(error) = result {
+            if matches!(error, Http3ParseError::FrameTooLarge { .. }) {
+                recorder.capture.inner.budget.mark_truncated();
+            }
             tracing::debug!(
                 ?error,
                 direction = ?recorder.direction,
@@ -1394,6 +1402,25 @@ mod tests {
             capture.is_active(),
             "a DATA preview still counts the full frame"
         );
+    }
+
+    #[test]
+    fn oversized_grease_marks_the_timeline_as_truncated() {
+        let capture = Http3Capture::new();
+        let id = StreamId::try_from(0).unwrap();
+        let (headers, _guard) = capture.register_request(id).unwrap();
+        let mut request = CaptureParser::request(capture.clone(), id, headers.clone());
+        request.inspect(&[1, 3, 0, 0, 0xd1]);
+        // The parser sees a 1 MiB + 1 GREASE length before the byte budget is exhausted.
+        request.inspect(&[0x21, 0x80, 0x10, 0, 1]);
+        assert!(!capture.is_active());
+        for _ in 0..64 {
+            request.inspect(&[0; 16 * 1024]);
+        }
+        request.inspect(&[0, 0, 1, 0xaa]); // Last padding byte, then DATA.
+        assert!(headers.get().is_some());
+        request.finish();
+        assert_eq!(capture.events().count(), 2);
     }
 
     #[test]
