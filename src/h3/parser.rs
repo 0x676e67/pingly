@@ -3,8 +3,8 @@
 use bytes::{Buf, BytesMut};
 
 use super::frame::{
-    parse_data, parse_headers, parse_priority_update, parse_settings, Frame, FrameType,
-    HeaderField, Http3FrameError, OpaqueFrame, StreamType, StreamTypeName,
+    decode_field_section, parse_data, parse_headers, parse_priority_update, parse_settings, Frame,
+    FrameType, HeaderField, Http3FrameError, OpaqueFrame, StreamType, StreamTypeName,
 };
 use crate::{quic::varint, tls::HexBytes};
 
@@ -123,6 +123,8 @@ enum MessageState {
     Initial,
 
     Body,
+
+    NoContent,
 
     Trailers,
 }
@@ -530,16 +532,28 @@ impl Http3Parser {
                 ) {
                     return Err(Http3ParseError::UnexpectedFrame { type_id });
                 }
-                if self.kind == StreamKind::Request && frame_type == FrameType::PushPromise {
-                    return Err(Http3ParseError::UnexpectedFrame { type_id });
+                if frame_type == FrameType::PushPromise {
+                    if self.kind == StreamKind::Request {
+                        return Err(Http3ParseError::UnexpectedFrame { type_id });
+                    }
+                    // Keep the original payload after validating both parts of the promise.
+                    // <https://www.rfc-editor.org/rfc/rfc9114#section-7.2.5>
+                    let (_, id_len) =
+                        varint::decode(payload).ok_or(Http3FrameError::IncompletePushId)?;
+                    decode_field_section(&payload[id_len..], self.max_field_section_size)?;
                 }
-                if self.message_state == MessageState::Initial && frame_type == FrameType::Data {
-                    return Err(Http3ParseError::ExpectedHeaders);
-                }
-                if self.message_state == MessageState::Trailers
-                    && matches!(frame_type, FrameType::Data | FrameType::Headers)
-                {
-                    return Err(Http3ParseError::UnexpectedFrame { type_id });
+                match (self.message_state, frame_type) {
+                    (MessageState::Initial, FrameType::Data) => {
+                        return Err(Http3ParseError::ExpectedHeaders);
+                    }
+                    (MessageState::NoContent, FrameType::Data) if payload.is_empty() => {}
+                    (
+                        MessageState::NoContent | MessageState::Trailers,
+                        FrameType::Data | FrameType::Headers,
+                    ) => {
+                        return Err(Http3ParseError::UnexpectedFrame { type_id });
+                    }
+                    _ => {}
                 }
             }
         }
@@ -578,6 +592,7 @@ impl Http3Parser {
                 match status.value.as_ref() {
                     b"101" => return Err(Http3ParseError::InvalidResponsePseudoHeaders),
                     [b'1', b'0'..=b'9', b'0'..=b'9'] => MessageState::Initial,
+                    b"204" | b"304" => MessageState::NoContent,
                     [b'2'..=b'5', b'0'..=b'9', b'0'..=b'9'] => MessageState::Body,
                     _ => return Err(Http3ParseError::InvalidResponsePseudoHeaders),
                 }
@@ -615,6 +630,9 @@ pub fn parse_request_stream(data: &[u8]) -> Result<Vec<Frame>, Http3ParseError> 
 ///
 /// Informational responses may precede one final response. Each response must begin with a
 /// `:status` pseudo-header. Trailers cannot contain pseudo-headers.
+/// [204](https://www.rfc-editor.org/rfc/rfc9110#section-15.3.5) and
+/// [304](https://www.rfc-editor.org/rfc/rfc9110#section-15.4.5) allow neither content nor trailers.
+/// PUSH_PROMISE retains its opaque payload after checking the push ID and QPACK field section.
 /// See [RFC 9114, Section 4.3](https://www.rfc-editor.org/rfc/rfc9114#section-4.3).
 ///
 /// # Errors
@@ -828,6 +846,61 @@ mod tests {
                 Err(Http3ParseError::InvalidResponsePseudoHeaders)
             );
         }
+    }
+
+    #[test]
+    fn responses_without_content_reject_body_bytes_and_trailers() {
+        let not_modified = [1, 3, 0, 0, 0xda];
+        let no_content = [1, 4, 0, 0, 0xff, 1];
+        let data = [0, 1, b'x'];
+        let etag = [1, 7, 0, 0, 0x57, 3, b'"', b'a', b'"'];
+        for headers in [&not_modified[..], &no_content] {
+            assert!(parse_response_stream(headers).is_ok());
+            for frame in [&data[..], &etag] {
+                let mut parser = Http3Parser::response();
+                parser.push(headers).unwrap();
+                assert_eq!(
+                    parser.push(frame).unwrap_err().error(),
+                    &Http3ParseError::UnexpectedFrame {
+                        type_id: frame[0].into()
+                    }
+                );
+            }
+            // Neither an extension nor an empty DATA frame adds content.
+            assert!(parse_response_stream(&[headers, &[0x21, 0, 0, 0]].concat()).is_ok());
+        }
+    }
+
+    #[test]
+    fn response_push_promise_requires_a_push_id_and_bounded_field_section() {
+        let ok = [1, 3, 0, 0, 0xd9];
+        for (payload, error) in [
+            (&[][..], Http3FrameError::IncompletePushId),
+            (&[0x40], Http3FrameError::IncompletePushId),
+            (&[0], Http3FrameError::QpackDecompression),
+            (&[0, 0], Http3FrameError::QpackDecompression),
+            (&[0, 0, 0, 0xff], Http3FrameError::QpackDecompression),
+        ] {
+            let mut response = vec![5, payload.len() as u8];
+            response.extend_from_slice(payload);
+            response.extend_from_slice(&ok);
+            assert_eq!(
+                parse_response_stream(&response),
+                Err(Http3ParseError::Frame(error))
+            );
+        }
+
+        // Push ID 64 followed by a stateless GET request.
+        let promise = [5, 10, 0x40, 0x40, 0, 0, 0xd1, 0xd7, 0x50, 1, b'a', 0xc1];
+        let response = [&promise[..], &ok].concat();
+        let frames = parse_response_stream(&response).unwrap();
+        assert!(matches!(&frames[0], Frame::Opaque(frame)
+            if frame.frame_type == FrameType::PushPromise && frame.payload.as_bytes() == &promise[2..]));
+        let mut parser = Http3Parser::response_with_limits(64, 64);
+        assert_eq!(
+            parser.push(&promise).unwrap_err().error(),
+            &Http3ParseError::Frame(Http3FrameError::QpackDecompression)
+        );
     }
 
     #[test]
