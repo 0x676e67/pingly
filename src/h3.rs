@@ -28,6 +28,6 @@ pub use frame::{
     StreamTypeName,
 };
 pub use parser::{
-    parse_request_stream, parse_response_stream, parse_unidirectional_stream, Http3ParseError,
-    Http3Parser, Http3PushError,
+    parse_connect_response_stream, parse_request_stream, parse_response_stream,
+    parse_unidirectional_stream, Http3ParseError, Http3Parser, Http3PushError,
 };
