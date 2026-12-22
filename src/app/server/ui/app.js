@@ -29,6 +29,7 @@ const WEBSOCKET_TRANSPORT_LABELS = {
 };
 const WEBSOCKET_PREPARE_RETRY_STATUS = 409;
 const UNAVAILABLE_LABEL = "Unavailable";
+const COMPARE_LABELS = ["Report A", "Report B"];
 const COMPARE_FILE_LIMIT = 8 * 1024 * 1024;
 const COMPARE_LIST_LIMIT = 2048;
 const HTTP2_CAPTURE_MAX_FRAMES = 512; // Per direction in tracker/inspector.rs.
@@ -2680,27 +2681,100 @@ async function readCompareFile(file) {
     }
 }
 
+function exampleReports() {
+    function makeReport(windowSize, fields) {
+        const settings = [
+            { HeaderTableSize: { id: 1, value: 65536 } },
+            { EnablePush: { id: 2, value: false } },
+            { InitialWindowSize: { id: 4, value: windowSize } },
+            { MaxHeaderListSize: { id: 6, value: 262144 } },
+        ];
+        return projectReport({
+            tls: { tls_version_negotiated: "TLSv1_3" },
+            http_version: "HTTP/2.0",
+            http2: {
+                sent_frames: [
+                    { frame_type: "Settings", stream_id: 0, length: settings.length * 6, settings },
+                    {
+                        frame_type: "Headers", stream_id: 1, flags: { raw: 5 },
+                        headers: fields.map(name => ({ name })),
+                    },
+                ],
+            },
+        });
+    }
+
+    return [
+        makeReport(6291456, [":method", ":authority", ":scheme", ":path", "user-agent", "accept", "accept-encoding"]),
+        makeReport(2097152, [":method", ":scheme", ":authority", ":path", "accept", "user-agent", "accept-encoding"]),
+    ];
+}
+
 function initCompare() {
+    const container = document.getElementById("compare-sources");
+    const example = document.getElementById("compare-example");
     const clear = document.getElementById("compare-clear");
+    const swap = document.getElementById("compare-swap");
     const summary = document.getElementById("compare-summary");
     const results = document.getElementById("compare-results");
-    const sources = ["Chrome", "wreq"].map(name => createCompareSource(name, update));
+    const sources = COMPARE_LABELS.map(name => createCompareSource(name, update));
+    swap.before(sources[0].card);
+    swap.after(sources[1].card);
     setText("compare-allowed-names", [...COMPARE_HEADERS.keys()].join(", "));
 
     function update() {
-        clear.disabled = sources.every(source => !source.result);
+        const empty = sources.every(source => !source.result);
+        example.hidden = !empty;
+        clear.hidden = empty;
         summary.replaceChildren();
         results.replaceChildren();
         const [left, right] = sources.map(source => source.result?.report);
+        swap.hidden = !left || !right;
         if (left && right) {
             renderComparison(summary, results, left, right);
         }
     }
 
-    clear.addEventListener("click", function () {
-        sources.forEach(source => source.reset());
+    container.addEventListener("dragover", function (event) {
+        event.preventDefault();
+        event.target.closest(".compare-source")?.classList.add("dragging");
+    });
+    container.addEventListener("dragleave", function (event) {
+        const card = event.target.closest(".compare-source");
+        if (card && !card.contains(event.relatedTarget)) {
+            card.classList.remove("dragging");
+        }
+    });
+    container.addEventListener("drop", function (event) {
+        event.preventDefault();
+        const files = event.dataTransfer.files;
+        const target = sources.find(source => source.card.contains(event.target));
+        target?.card.classList.remove("dragging");
+        if (files.length === 1 && target) {
+            void target.load(files[0]);
+        } else if (files.length === 2 && sources.every(source => !source.result)) {
+            void sources[0].load(files[0]);
+            void sources[1].load(files[1]);
+        } else {
+            showToast("Drop one file per side, or clear both to load a pair.");
+        }
+    });
+
+    example.addEventListener("click", function () {
+        exampleReports().forEach((report, index) => sources[index].show({ report, example: true }));
         update();
-        document.querySelector("#compare-sources button").focus();
+        swap.focus({ preventScroll: true });
+    });
+    swap.addEventListener("click", function () {
+        const [left, right] = sources.map(source => source.result);
+        sources[0].show(right);
+        sources[1].show(left);
+        update();
+    });
+    clear.addEventListener("click", function () {
+        sources.forEach(source => source.show(null));
+        update();
+        sources[0].card.querySelector("button").focus();
     });
 }
 
@@ -2708,11 +2782,11 @@ function createCompareSource(name, onChange) {
     const card = document.getElementById("compare-source").content.firstElementChild.cloneNode(true);
     const input = card.querySelector("input");
     const button = card.querySelector("button");
-    const status = card.querySelector("p");
+    const status = card.querySelector(".compare-file-status");
     const select = card.querySelector("select");
-    const source = { result: null, reset };
+    const source = { card, result: null, load, show };
 
-    card.querySelector("h2").textContent = name;
+    card.querySelector("strong").textContent = name;
     input.setAttribute("aria-label", name + " file");
     select.setAttribute("aria-label", name + " request stream");
     button.addEventListener("click", () => input.click());
@@ -2723,54 +2797,49 @@ function createCompareSource(name, onChange) {
             void load(file);
         }
     });
-    card.addEventListener("dragover", function (event) {
-        event.preventDefault();
-        card.classList.add("dragging");
-    });
-    card.addEventListener("dragleave", () => card.classList.remove("dragging"));
-    card.addEventListener("drop", function (event) {
-        event.preventDefault();
-        card.classList.remove("dragging");
-        void load(event.dataTransfer.files.length === 1 ? event.dataTransfer.files[0] : null);
-    });
     select.addEventListener("change", function () {
         source.result.report.streamId = select.value ? Number(select.value) : null;
         onChange();
     });
 
-    function reset() {
-        source.result = null;
-        card.dataset.state = "empty";
-        select.hidden = true;
-        select.replaceChildren();
-        button.querySelector("span").textContent = "Choose JSON";
-        button.setAttribute("aria-label", "Choose " + name + " JSON");
-        status.textContent = "Drop one JSON file here · Up to 8 MiB";
-    }
-
     async function load(file) {
-        reset();
         const pending = {};
-        source.result = pending;
-        status.textContent = "Reading report…";
+        show(pending);
         onChange();
-        const result = file ? await readCompareFile(file) : { error: "Drop one report at a time." };
+        const result = await readCompareFile(file);
         if (source.result !== pending) {
             return; // Replaced or cleared while the file was being read.
         }
+        show(result);
+        onChange();
+    }
+
+    function show(result) {
         source.result = result;
-        if (result.error) {
-            card.dataset.state = "error";
-            status.textContent = result.error;
+        select.hidden = true;
+        select.replaceChildren();
+        const report = result?.report;
+        button.setAttribute("aria-label", (report ? "Replace " : "Choose ") + name + " JSON");
+        if (!result) {
+            card.dataset.state = "empty";
+            status.textContent = "";
+            return;
+        }
+        if (!report) {
+            card.dataset.state = result.error ? "error" : "loading";
+            status.textContent = result.error || "Reading report…";
             return;
         }
 
-        const report = result.report;
         card.dataset.state = "ready";
-        button.querySelector("span").textContent = "Replace";
-        button.setAttribute("aria-label", "Replace " + name + " JSON");
-        const parts = [report.tls, report.http].filter(Boolean);
-        if (report.streams.size && report.streamId === null) {
+        const tls = report.tls?.replace("v", " ").replace("_", ".");
+        const http = report.http?.replace(/^(HTTP\/[23])\.0$/, "$1");
+        const parts = [tls, http].filter(Boolean);
+        if (result.example) {
+            parts.unshift("Example");
+        }
+        // After a swap, a manually selected stream must still be editable.
+        if (report.streams.size && (report.streams.size > 1 || report.partial)) {
             parts.push(report.streams.size === 1
                 ? "1 visible request stream"
                 : report.streams.size + " request streams");
@@ -2778,6 +2847,7 @@ function createCompareSource(name, onChange) {
             for (const [id, request] of report.streams) {
                 select.append(new Option("Stream " + id + (request ? "" : " (incomplete)"), id));
             }
+            select.value = report.streamId === null ? "" : String(report.streamId);
             select.hidden = false;
         } else if (report.streamId !== null) {
             const complete = report.streams.get(report.streamId);
@@ -2789,11 +2859,9 @@ function createCompareSource(name, onChange) {
             parts.push("Capture may be incomplete");
         }
         status.textContent = parts.join(" · ");
-        onChange();
     }
 
-    reset();
-    document.getElementById("compare-sources").append(card);
+    show(null);
     return source;
 }
 
@@ -2816,11 +2884,11 @@ function renderComparison(summary, results, left, right) {
             row.focus({ preventScroll: true });
             row.scrollIntoView({ block: "center" });
         });
-        for (const [name, value] of [["Chrome", first.left], ["wreq", first.right]]) {
+        for (const [index, value] of [first.left, first.right].entries()) {
             const side = create("div");
             const code = create("code");
             code.append(compareValue(value));
-            side.append(create("strong", "small", name), code);
+            side.append(create("strong", "small", COMPARE_LABELS[index]), code);
             banner.append(side);
         }
         banner.append(jump);
@@ -2880,7 +2948,7 @@ function compareTable(group) {
         cells: [row.position + (row.different ? " ≠" : ""), compareValue(row.left), compareValue(row.right)],
     }));
     const table = createTable(
-        [group.ordered ? "Order" : "Field", "Chrome", "wreq"],
+        [group.ordered ? "Order" : "Field", ...COMPARE_LABELS],
         body,
         ["", "font-monospace", "font-monospace"]
     );

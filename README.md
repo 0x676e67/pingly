@@ -57,10 +57,13 @@ Options:
 
 ## Compare two reports
 
-Use Chrome and wreq to request `/api/all` from the same test endpoint and save each response.
-For a connection timeline, request `/api/all?connection=reuse`. Open `/#compare` in Pingly
-and choose one JSON file per side (up to 8 MiB each). Select the matching request stream
-when a report contains multiple requests or the capture may be incomplete.
+Save two `/api/all` responses from the same test endpoint. For a connection timeline,
+request `/api/all?connection=reuse`. Open `/#compare` in Pingly and choose a JSON file for
+each side (up to 8 MiB each). When both sides are empty, you can drop two files together
+to load Report A and Report B in order. Select **Try an example** to explore without files.
+
+Select matching request streams when a report contains multiple requests or the capture
+may be incomplete. **Swap reports** moves each report with its selected stream.
 
 Compare highlights the first confirmed difference in negotiated TLS version, HTTP version,
 initial client HTTP/2 SETTINGS, pseudo-header order, or selected request header names, in that
