@@ -279,7 +279,7 @@ struct Http3StreamInfo {
     /// Whether either direction was reset.
     reset: bool,
 
-    /// Whether the client request direction ended with FIN, reset, or STOP_SENDING.
+    /// Whether a read reported an upload FIN or reset.
     client_ended: bool,
 
     /// Whether the server response direction ended with FIN, reset, or STOP_SENDING.
@@ -918,7 +918,7 @@ impl Http3TrackInfo {
             headers: capture.headers,
             events: capture.capture.events(),
             event_snapshot,
-            capture_truncated: !capture.capture.is_active(),
+            capture_truncated: capture.capture.is_truncated(),
         })
     }
 }

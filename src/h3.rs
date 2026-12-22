@@ -4,7 +4,7 @@
 //! response direction, or client-initiated unidirectional stream when constructing
 //! [`Http3Parser`]. The parser accepts decrypted stream bytes; encrypted UDP datagrams must first
 //! be processed by a QUIC stack.
-//! HEADERS decoding is stateless: field sections that reference the QPACK dynamic table return
+//! HEADERS and PUSH_PROMISE use stateless decoding. References to the QPACK dynamic table return
 //! [`Http3ParseError::Frame`]. This matches peers configured with zero dynamic-table capacity,
 //! including Pingly's server. Reconstructing arbitrary third-party connections also requires
 //! processing their QPACK encoder stream.
@@ -28,6 +28,6 @@ pub use frame::{
     StreamTypeName,
 };
 pub use parser::{
-    parse_request_stream, parse_response_stream, parse_unidirectional_stream, Http3ParseError,
-    Http3Parser, Http3PushError,
+    parse_connect_response_stream, parse_request_stream, parse_response_stream,
+    parse_unidirectional_stream, Http3ParseError, Http3Parser, Http3PushError,
 };

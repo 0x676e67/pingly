@@ -54,6 +54,7 @@ const COMPARE_HEADERS = new Map([
 const JSON_ROUTE_FEEDBACK_MS = 300;
 const PRIORITY_PROBE_TIMEOUT_MS = 10_000;
 const PRIORITY_PROBE_SETTLE_MS = 250;
+const H3_REQUEST_CANCELLED = 0x10c;
 const WEBSOCKET_DEFAULT_MAX_MESSAGE_SIZE = 256 * 1024;
 const WEBSOCKET_HISTORY_LIMIT = 100;
 const WEBSOCKET_TEXT_PREVIEW_LIMIT = 4096;
@@ -1654,7 +1655,7 @@ function renderHttp3Streams(http3) {
                 String(Array.isArray(stream.event_indices) ? stream.event_indices.length : 0),
                 http3PayloadSize(stream.client_payload_bytes, http3.capture_truncated) + " / " +
                     http3PayloadSize(stream.server_payload_bytes, http3.capture_truncated),
-                createHttpStreamState(stream),
+                createHttp3StreamState(stream, events),
             ],
         };
     });
@@ -1683,6 +1684,19 @@ function renderHttp3Streams(http3) {
     const eventIndices = Array.isArray(selected.event_indices) ? selected.event_indices : [];
     section.append(renderHttp3EventTimeline(events, eventIndices));
     return section;
+}
+
+function createHttp3StreamState(stream, events) {
+    if (!stream.reset && Array.isArray(stream.event_indices)) {
+        for (const index of stream.event_indices) {
+            const event = events[index];
+            if (event?.event_type === "StopSending" && event.direction === "ClientToServer") {
+                const label = event.error_code === H3_REQUEST_CANCELLED ? "Cancelled" : "Stopped";
+                return create("span", "badge bg-red-lt text-red", label);
+            }
+        }
+    }
+    return createHttpStreamState(stream);
 }
 
 function http3PayloadSize(bytes, truncated) {
