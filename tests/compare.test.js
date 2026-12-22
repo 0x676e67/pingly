@@ -161,6 +161,44 @@ test("missing initial SETTINGS cannot be replaced by later updates or a malforme
     }
 });
 
+test("a SETTINGS update after WINDOW_UPDATE cannot replace an omitted initial frame", () => {
+    const windowUpdate = { frame_type: "WindowUpdate", length: 4, increment: 1048576 };
+    const update = settings([1, 8192]);
+    delete update.stream_id;
+    const headers = request(1, ":method", ":path", "accept");
+    const legacy = report(windowUpdate, update, headers);
+    const withEmpty = report(settings(), windowUpdate, settings([1, 4096]), headers);
+
+    const result = compare(withEmpty, legacy);
+    assert.equal(result.first, null);
+    assert.equal(result.incomplete, true);
+    assert.equal(result.groups[1].rows[0].left, "Empty");
+    assert.equal(result.groups[1].rows[0].right, null);
+
+    const different = report(windowUpdate, update, request(1, ":method", ":path", "te"));
+    assert.equal(compare(withEmpty, different).first.label, "Request headers #1");
+});
+
+test("a pseudo-header after a visible or hidden regular field invalidates the header block", () => {
+    const reference = report(settings(), request(1, ":method", ":path", "accept"));
+    const current = report();
+    current.http2.events = [settings(), request(1, ":method", "accept", ":path")]
+        .map(frame => ({ ...frame, direction: "ClientToServer" }));
+    const legacy = report(settings(), {
+        ...request(1),
+        flags: ["EndHeaders (0x4)"],
+        headers: [":method: GET", "cookie: private", ":path: /", "accept: private"],
+    });
+
+    for (const data of [current, legacy]) {
+        const result = compare(reference, data);
+        assert.equal(result.first, null);
+        assert.equal(result.incomplete, true);
+        assert.equal(result.groups[2].rows[0].right, null);
+        assert.equal(result.groups[3].rows[0].right, null);
+    }
+});
+
 test("select reused request streams independently, without comparing their IDs", () => {
     const left = ui.projectReport(report(settings(), request(1, ":method", "te"), request(3, ":method", "accept")));
     const right = ui.projectReport(report(settings(), request(7, ":method", "accept"), request(9, ":method", "te")));

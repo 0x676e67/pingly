@@ -2507,12 +2507,10 @@ function projectReport(data) {
 
 function initialSettings(frames, legacy = false) {
     for (const frame of frames) {
-        // The initial SETTINGS precedes request traffic (RFC 9113 §3.4).
-        if (frame.frame_type === "Headers" || frame.frame_type === "Data") {
-            return null;
-        }
+        // The preface starts with SETTINGS. Older exports omitted this frame when empty.
+        // <https://www.rfc-editor.org/rfc/rfc9113.html#section-3.4>
         if (frame.frame_type !== "Settings") {
-            continue;
+            return null;
         }
         if (frame.truncated || !Array.isArray(frame.settings) ||
             frame.settings.length > COMPARE_LIST_LIMIT || frame.length !== frame.settings.length * 6) {
@@ -2587,16 +2585,23 @@ function requestFieldOrder(frame, legacy) {
     }
     const pseudo = [];
     const headers = [];
+    let sawRegularField = false;
     for (const field of frame.headers) {
         const fieldName = compareFieldName(field, legacy);
         if (fieldName === null || fieldName === ":status") {
             return null;
         }
+        // Even hidden regular fields end the pseudo-header section.
+        // <https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3>
+        const isPseudo = fieldName.startsWith(":");
+        if (isPseudo && sawRegularField) {
+            return null;
+        }
+        sawRegularField ||= !isPseudo;
         const name = COMPARE_HEADERS.get(fieldName);
-        if (name?.startsWith(":")) {
-            pseudo.push(name);
-        } else if (name) {
-            headers.push(name);
+        if (name) {
+            const group = isPseudo ? pseudo : headers;
+            group.push(name);
         }
     }
     return { pseudo, headers };
