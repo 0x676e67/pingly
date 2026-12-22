@@ -1448,8 +1448,11 @@
             font-size: 0.6875rem;
         }
 
+        #panel-compare {
+            container-type: inline-size;
+        }
+
         .compare-intro,
-        .compare-source-heading,
         .compare-banner {
             display: flex;
             align-items: center;
@@ -1458,13 +1461,13 @@
         }
 
         .compare-intro p,
-        .compare-banner p,
-        .compare-source p {
+        .compare-banner p {
             margin: 0;
         }
 
         .compare-intro {
-            margin-bottom: 0.875rem;
+            margin: -0.875rem 0 1.25rem;
+            color: var(--pingly-text-muted);
         }
 
         .compare-intro .btn {
@@ -1473,87 +1476,205 @@
 
         .compare-sources {
             display: grid;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 1rem;
+            grid-template: "a swap b" auto / minmax(0, 1fr) 1.75rem minmax(0, 1fr);
+        }
+
+        #compare-swap {
+            grid-area: swap;
+            place-self: center;
+            z-index: 1;
+            border-radius: 50%;
         }
 
         .compare-source {
+            --report-color: var(--pingly-blue);
+            --report-tint: var(--pingly-blue-muted);
+            display: flex;
+            grid-area: a;
+            flex-direction: column;
             min-width: 0;
-            padding: 1.125rem;
             border: 1px dashed var(--pingly-border-strong);
             border-radius: var(--pingly-radius);
             background: var(--pingly-surface-raised);
-            box-shadow: var(--pingly-shadow-small);
+        }
+
+        .compare-source:last-child {
+            --report-color: var(--pingly-violet);
+            --report-tint: var(--pingly-violet-muted);
+            grid-area: b;
         }
 
         .compare-source[data-state="ready"] {
             border: 1px solid var(--pingly-border);
+            box-shadow: var(--pingly-shadow-small);
+        }
+
+        .compare-source:has(.compare-pick:hover),
+        .compare-source.dragging {
+            border-color: var(--report-color);
         }
 
         .compare-source.dragging {
-            border-color: var(--pingly-accent);
-            background: var(--pingly-accent-muted);
+            background: var(--report-tint);
         }
 
-        .compare-source h2,
-        .compare-banner h2 {
-            margin: 0;
-            font-size: 1.0625rem;
+        .compare-pick {
+            display: flex;
+            flex: 1;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 0.75rem;
+            padding: 2.25rem 1.25rem;
+            border: 0;
+            border-radius: inherit;
+            color: var(--pingly-text);
+            background: transparent;
+            cursor: pointer;
+        }
+
+        .compare-pick:hover {
+            background: var(--pingly-hover);
+        }
+
+        .compare-icon {
+            display: grid;
+            flex: none;
+            width: 3rem;
+            height: 3rem;
+            place-items: center;
+            border-radius: 0.75rem;
+            color: var(--report-color);
+            background: var(--report-tint);
+        }
+
+        .compare-icon:not(:has(svg)) {
+            display: none;
+        }
+
+        .compare-description {
+            min-width: 0;
+            overflow-wrap: anywhere;
+            color: var(--pingly-text-muted);
+        }
+
+        .compare-description strong {
+            display: block;
+            margin-bottom: 0.1875rem;
+            color: var(--pingly-text);
+            font-size: 1.125rem;
             font-weight: 650;
         }
 
-        .compare-source h2::before {
-            display: inline-grid;
-            width: 1.875rem;
-            height: 1.875rem;
-            margin-right: 0.625rem;
-            place-items: center;
-            border-radius: var(--pingly-radius-small);
-            color: var(--pingly-blue);
-            background: var(--pingly-blue-muted);
-            font: 600 0.875rem var(--pingly-font-mono);
-            content: "A";
+        .compare-prompt b {
+            color: var(--report-color);
+            font-weight: 600;
         }
 
-        .compare-source + .compare-source h2::before {
-            color: var(--pingly-violet);
-            background: var(--pingly-violet-muted);
-            content: "B";
+        .compare-pick:hover .compare-prompt b {
+            text-decoration: underline;
         }
 
-        .compare-source .compare-file-status {
-            margin-top: 0.875rem;
-            color: var(--pingly-text-muted);
-            font-size: 0.8125rem;
+        .compare-source:not([data-state="empty"]) .compare-prompt,
+        .compare-source:not([data-state="ready"]) .compare-replace,
+        .compare-source:not([data-state="ready"]) .compare-icon > :last-child,
+        .compare-source[data-state="ready"] .compare-icon > :first-child {
+            display: none;
+        }
+
+        .compare-source[data-state="error"] {
+            border-color: var(--pingly-danger);
         }
 
         .compare-source[data-state="error"] .compare-file-status {
             color: var(--pingly-danger);
         }
 
+        .compare-sources:has([data-state="ready"]) .compare-pick {
+            flex-direction: row;
+            justify-content: flex-start;
+            padding: 1.125rem 1.25rem;
+            text-align: left;
+        }
+
+        .compare-sources:has([data-state="ready"]) .compare-icon {
+            width: 2.375rem;
+            height: 2.375rem;
+            border-radius: var(--pingly-radius);
+        }
+
+        .compare-sources:has([data-state="ready"]) .compare-icon svg {
+            width: 1.25rem;
+            height: 1.25rem;
+        }
+
+        .compare-source[data-state="ready"] strong {
+            color: var(--report-color);
+            font-size: 1rem;
+        }
+
+        .compare-file-status {
+            font-size: 0.8125rem;
+        }
+
+        .compare-replace {
+            margin-left: auto;
+        }
+
         .compare-source select {
-            width: 100%;
-            margin-top: 0.75rem;
+            min-width: 0;
+            margin: 0 1.25rem 1rem;
             padding: 0.5rem;
             border: 1px solid var(--pingly-border-strong);
             border-radius: var(--pingly-radius-small);
             background: var(--pingly-surface);
         }
 
+        .compare-meta {
+            display: flow-root;
+            margin: 0.875rem 0 1.5rem;
+            color: var(--pingly-text-muted);
+            font-size: 0.8125rem;
+        }
+
         .compare-privacy {
             display: flex;
+            float: left;
+            max-width: calc(100% - 7rem);
             align-items: flex-start;
             gap: 0.375rem;
-            margin: 0.875rem 0 1.75rem;
-            color: var(--pingly-text-muted);
-            font-size: 0.75rem;
+            margin: 0;
         }
 
         .compare-privacy svg {
-            width: 0.875rem;
-            height: 0.875rem;
+            width: 0.9375rem;
+            height: 0.9375rem;
             flex-shrink: 0;
             margin-top: 0.125rem;
+        }
+
+        .compare-help > summary {
+            width: fit-content;
+            margin-left: auto;
+        }
+
+        .compare-help > p:first-of-type {
+            clear: both;
+            padding-top: 0.875rem;
+        }
+
+        .compare-banner h2 {
+            margin: 0;
+            font-weight: 650;
+            font-size: 1.125rem;
+        }
+
+        .compare-banner > div:nth-child(2) strong {
+            color: var(--pingly-blue);
+        }
+
+        .compare-banner > div:nth-child(3) strong {
+            color: var(--pingly-violet);
         }
 
         .compare-banner {
@@ -1589,8 +1710,19 @@
             table-layout: fixed;
         }
 
+        #compare-results .analysis-section {
+            margin-bottom: 1.5rem;
+        }
+
+        #compare-results .section-heading {
+            margin-bottom: 0.625rem;
+            padding-bottom: 0;
+            border-bottom: 0;
+        }
+
         .compare-table .data-table :is(th, td) {
             min-width: 0;
+            padding: 0.5625rem 0.875rem;
             overflow-wrap: anywhere;
             white-space: normal;
         }
@@ -1621,7 +1753,6 @@
             box-shadow: inset 3px 0 var(--pingly-accent);
         }
 
-        .compare-help,
         .compare-received {
             padding: 1rem 0;
             border-top: 1px solid var(--pingly-border);
@@ -1645,12 +1776,7 @@
             line-height: 1.9;
         }
 
-        @media (max-width: 39.99rem), (min-width: 48rem) and (max-width: 53.99rem) {
-            .compare-sources {
-                grid-template-columns: minmax(0, 1fr);
-                gap: 0.75rem;
-            }
-
+        @container (max-width: 52rem) {
             .compare-banner[data-state="different"] {
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
@@ -1659,10 +1785,56 @@
             .compare-banner > button {
                 grid-column: 1 / -1;
             }
+        }
+
+        @container (max-width: 40rem) {
+            .compare-intro {
+                margin-bottom: 1rem;
+                font-size: 0.8125rem;
+            }
+
+            .compare-intro .btn svg {
+                display: none;
+            }
+
+            .compare-sources {
+                grid-template: "a" auto "swap" 1.375rem "b" auto / minmax(0, 1fr);
+            }
+
+            #compare-swap svg {
+                transform: rotate(90deg);
+            }
+
+            .compare-pick,
+            .compare-sources:has([data-state="ready"]) .compare-pick {
+                flex-direction: row;
+                justify-content: flex-start;
+                padding: 1rem;
+                text-align: left;
+            }
+
+            .compare-icon {
+                width: 2.5rem;
+                height: 2.5rem;
+            }
+
+            .compare-meta {
+                font-size: 0.75rem;
+            }
+
+            .compare-banner {
+                padding: 0.875rem;
+            }
 
             .compare-table .data-table :is(th, td) {
                 padding: 0.625rem 0.375rem;
                 font-size: 0.75rem;
+            }
+        }
+
+        @container (max-width: 22rem) {
+            .compare-source[data-state="ready"] .compare-icon {
+                display: none;
             }
         }
 
@@ -2866,57 +3038,85 @@
                         </section>
                         <section id="panel-compare" role="tabpanel" data-panel="compare" hidden>
                             <div class="compare-intro">
-                                <p>Choose two Pingly <code>/api/all</code> reports from the same test endpoint.</p>
-                                <button type="button" class="btn btn-outline-secondary btn-sm" id="compare-clear" disabled>
+                                <p>Choose two <code>/api/all</code> reports from the same endpoint.</p>
+                                <button type="button" class="btn btn-outline-secondary btn-sm" id="compare-example">
+                                    <i data-lucide="folder-plus" aria-hidden="true"></i>
+                                    Try an example
+                                </button>
+                                <button type="button" class="btn btn-outline-secondary btn-sm" id="compare-clear" hidden>
                                     <i data-lucide="rotate-ccw" aria-hidden="true"></i>
                                     Clear both
                                 </button>
                             </div>
-                            <div class="compare-sources" id="compare-sources"></div>
+                            <div class="compare-sources" id="compare-sources">
+                                <button
+                                    type="button"
+                                    class="btn icon-button"
+                                    id="compare-swap"
+                                    title="Swap reports"
+                                    aria-label="Swap reports"
+                                    hidden
+                                >
+                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
+                                        <path d="M3 8h17l-4-4M21 16H4l4 4" stroke-linecap="round" stroke-linejoin="round"/>
+                                    </svg>
+                                </button>
+                            </div>
                             <template id="compare-source">
                                 <section class="compare-source">
-                                    <div class="compare-source-heading">
-                                        <h2></h2>
-                                        <input type="file" accept=".json,application/json" hidden>
-                                        <button type="button" class="btn btn-outline-secondary btn-sm">
-                                            <i data-lucide="file-up" aria-hidden="true"></i>
-                                            <span>Choose JSON</span>
-                                        </button>
-                                    </div>
-                                    <p class="compare-file-status" role="status"></p>
+                                    <input type="file" accept=".json,application/json" hidden>
+                                    <button type="button" class="compare-pick">
+                                        <span class="compare-icon" aria-hidden="true">
+                                            <i data-lucide="file-json"></i>
+                                            <i data-lucide="file-check"></i>
+                                        </span>
+                                        <span class="compare-description">
+                                            <strong></strong>
+                                            <span class="compare-prompt">Drop a JSON file here or <b>browse</b></span>
+                                            <span class="compare-file-status" role="status"></span>
+                                        </span>
+                                        <span class="btn btn-outline-secondary btn-sm compare-replace">Replace</span>
+                                    </button>
                                     <select hidden></select>
                                 </section>
                             </template>
-                            <p class="compare-privacy">
-                                <i data-lucide="lock-keyhole" aria-hidden="true"></i>
-                                Files stay in this tab. Only protocol versions, SETTINGS, stream IDs and selected header names are kept.
-                            </p>
+                            <div class="compare-meta">
+                                <p class="compare-privacy">
+                                    <i data-lucide="lock-keyhole" aria-hidden="true"></i>
+                                    Files stay in this tab. Up to 8 MiB each.
+                                </p>
+                                <details class="compare-help">
+                                    <summary>How it works</summary>
+                                    <p>
+                                        When both sides are empty, drop two files together to load Report A and Report B
+                                        in order. You can also choose files separately. Only protocol versions, SETTINGS,
+                                        stream IDs and selected header names are kept.
+                                    </p>
+                                    <ol>
+                                        <li>Check the negotiated TLS version, then the HTTP version.</li>
+                                        <li>
+                                            Compare the initial HTTP/2 SETTINGS sent by each client, skipping acknowledgments.
+                                            Each row shows <code>ID = value</code> and the setting name when known.
+                                        </li>
+                                        <li>Compare request pseudo-headers, then allowed header names, in order. Repeated entries count.</li>
+                                    </ol>
+                                    <p>
+                                        Choose the matching stream when a report contains multiple requests or may be incomplete.
+                                        Even one visible request can come from a reused connection. Stream numbers and server
+                                        SETTINGS do not affect the result.
+                                    </p>
+                                    <p>
+                                        Missing or incomplete sections are marked unavailable. Older reports may omit received frames.
+                                        Lists over 2,048 entries are skipped. Some capture limits leave no truncation marker.
+                                    </p>
+                                    <details>
+                                        <summary>Included header names</summary>
+                                        <p id="compare-allowed-names" class="font-monospace"></p>
+                                    </details>
+                                </details>
+                            </div>
                             <div id="compare-summary" role="status"></div>
                             <div id="compare-results"></div>
-                            <details class="compare-help" open>
-                                <summary>How comparison works</summary>
-                                <ol>
-                                    <li>Check the negotiated TLS version, then the HTTP version.</li>
-                                    <li>
-                                        Compare the initial HTTP/2 SETTINGS sent by each client, skipping acknowledgments.
-                                        Each row shows <code>ID = value</code> and the setting name when known.
-                                    </li>
-                                    <li>Compare request pseudo-headers, then allowed header names, in order. Repeated entries count.</li>
-                                </ol>
-                                <p>
-                                    Choose the matching stream when a report contains multiple requests or may be incomplete.
-                                    Even one visible request can come from a reused connection. Stream numbers and server
-                                    SETTINGS do not affect the result.
-                                </p>
-                                <p>
-                                    Missing or incomplete sections are marked unavailable. Older reports may omit received frames.
-                                    Lists over 2,048 entries are skipped. Some capture limits leave no truncation marker.
-                                </p>
-                                <details>
-                                    <summary>Included header names</summary>
-                                    <p id="compare-allowed-names" class="font-monospace"></p>
-                                </details>
-                            </details>
                         </section>
                         <section id="panel-json" role="tabpanel" data-panel="json" hidden>
                             <div class="json-panel">

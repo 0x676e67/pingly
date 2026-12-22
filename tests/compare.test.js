@@ -48,6 +48,19 @@ function compare(a, b) {
     return ui.compareReports(ui.projectReport(a), ui.projectReport(b));
 }
 
+test("the built-in example shows the first SETTINGS difference in either order", () => {
+    const [a, b] = ui.exampleReports();
+    const result = ui.compareReports(a, b);
+    assert.equal(result.incomplete, false);
+    assert.equal(result.first.label, "HTTP/2 SETTINGS #3");
+    assert.equal(result.first.left, "4 = 6291456 · INITIAL_WINDOW_SIZE");
+    assert.equal(result.first.right, "4 = 2097152 · INITIAL_WINDOW_SIZE");
+    const swapped = ui.compareReports(b, a);
+    assert.equal(swapped.first.label, result.first.label);
+    assert.equal(swapped.first.left, result.first.right);
+    assert.equal(swapped.first.right, result.first.left);
+});
+
 test("legacy sent_frames and directional events agree for the Chrome fixtures", () => {
     const old = sample("chrome_150");
     const recent = sample("chrome_152");
