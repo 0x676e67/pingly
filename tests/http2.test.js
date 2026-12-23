@@ -10,12 +10,28 @@ const filename = join(__dirname, "../src/app/server/ui/app.js");
 const script = new vm.Script(readFileSync(filename, "utf8"), { filename });
 
 function loadUI() {
+    class Element {
+        dataset = {};
+        classList = { add() {} };
+        children = [];
+        append(...nodes) { this.children.push(...nodes); }
+        replaceChildren(...nodes) { this.children = nodes; }
+        hasChildNodes() { return this.children.length > 0; }
+        get textContent() { return this.children.map(node => node.textContent).join(" "); }
+        set textContent(text) { this.children = [{ textContent: text }]; }
+        setAttribute() {}
+        addEventListener() {}
+    }
+    const panels = { "h2-content": new Element(), "h3-content": new Element() };
     const ui = vm.createContext({
+        Error,
+        Node: Element,
         TextEncoder,
         URLSearchParams,
         document: {
             addEventListener() {},
-            createElement: () => ({ dataset: {}, append() {}, setAttribute() {}, addEventListener() {} }),
+            createElement: () => new Element(),
+            getElementById: id => panels[id],
         },
         window: { matchMedia: () => ({}) },
     });
@@ -61,22 +77,67 @@ test("HTTP/2 request headers and priority probes use the current opening block",
     assert.throws(() => ui.extractHttp2PriorityObservation(data, path), /not captured/);
 });
 
-test("a probe selects its own timeline without changing the report used for copy and download", async () => {
+test("a failed probe replaces the previous timeline without changing the report used for copy and download", async () => {
     const ui = loadUI();
     const state = vm.runInContext("state", ui);
-    const initial = { http2: { current_stream_id: 1, events: [request(1, "/original", "u=1")] } };
+    const panel = ui.document.getElementById("h2-content");
+    const scenario = { id: "fetch-auto", kind: "fetch" };
+    const initial = {
+        http2: {
+            current_stream_id: 1, events: [request(1, "/original", "u=1")],
+            streams: [{ stream_id: 1, method: "GET", path: "/original", event_indices: [0] }],
+        },
+    };
     const original = JSON.stringify(initial);
     state.data = state.jsonData = initial;
-    ui.refreshPriorityProbeViews = () => {};
     ui.showToast = assert.fail;
     ui.captureFetchPriorityProbe = async path => ({
-        http2: { current_stream_id: 3, events: [request(3, path, "u=2")] },
+        http2: {
+            current_stream_id: 3, events: [request(3, path, "u=2")],
+            streams: [{ stream_id: 3, method: "GET", path, event_indices: [0] }],
+        },
     });
-    await ui.runPriorityProbe("http2", { id: "fetch-auto", kind: "fetch" });
+    await ui.runPriorityProbe("http2", scenario);
     assert.equal(state.h2SelectedStreamId, 3);
-    assert.equal(state.h2ProbeTimeline.current_stream_id, 3);
+    assert.match(panel.textContent, /Stream 3 timeline/);
+
+    const truncated = {
+        ...state.h2ProbeTimeline, current_stream_id: null,
+        capture_truncated: true, capture: { client: "frame_limit" },
+    };
+    ui.showToast = () => {};
+    ui.captureFetchPriorityProbe = async () => ({ http2: truncated });
+    await ui.runPriorityProbe("http2", scenario);
+    assert.equal(state.priorityProbes.http2.get(scenario.id).status, "error");
+    assert.equal(state.h2SelectedStreamId, null);
+    assert.match(panel.textContent, /Latest priority probe/);
+    assert.match(panel.textContent, /Client frame limit/);
+    assert.match(panel.textContent, /Current request unavailable/);
+    assert.doesNotMatch(panel.textContent, /Stream 3 timeline/);
+
+    ui.captureFetchPriorityProbe = async () => { throw new Error("Probe timed out"); };
+    await ui.runPriorityProbe("http2", scenario);
+    assert.match(panel.textContent, /Probe timed out/);
+    assert.match(panel.textContent, /Stream 1 timeline/);
+    assert.doesNotMatch(panel.textContent, /Latest priority probe|Client frame limit/);
     assert.equal(JSON.stringify(state.jsonData), original);
     assert.equal(JSON.stringify(state.data), original);
+});
+
+test("a capture ending before the first request still displays the connection and its limit", () => {
+    const ui = loadUI();
+    const settings = { frame_type: "Settings", stream_id: 0, settings: [] };
+    const http2 = {
+        current_stream_id: null, capture_truncated: true, capture: { client: "header_limit" },
+        sent_frames: [settings], events: [{ ...settings, direction: "ClientToServer" }], streams: [],
+    };
+    ui.renderHttp2(http2);
+    const content = ui.document.getElementById("h2-content").textContent;
+    assert.match(content, /Not available/);
+    assert.match(content, /Client header limit/);
+    assert.match(content, /No HTTP\/2 request streams were captured/);
+    assert.match(content, /Settings/);
+    assert.equal(ui.getRequestHeaders({ http2 }).length, 0);
 });
 
 test("stream selection skips priority-only targets and shows directional capture limits", () => {
@@ -110,6 +171,10 @@ test("stream selection skips priority-only targets and shows directional capture
     delete http2.current_stream_id;
     ui.renderHttp2Streams(http2);
     assert.equal(state.h2SelectedStreamId, 3);
+    state.h2ProbeTimeline = http2;
+    state.h2SelectedStreamId = null;
+    ui.renderHttp2Streams(http2);
+    assert.equal(state.h2SelectedStreamId, null);
 });
 
 test("only a server NO_ERROR after a completed response can stop an unfinished upload", () => {

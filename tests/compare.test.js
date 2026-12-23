@@ -387,6 +387,21 @@ test("an unmatched current request does not auto-select another stream in the co
     }
 });
 
+test("a capture without the first HEADERS retains SETTINGS but cannot establish a match", () => {
+    const data = report(settings([1, 42]));
+    data.http2.current_stream_id = null;
+    data.http2.capture_truncated = true;
+    data.http2.capture = { client: "header_limit" };
+    data.http2.streams = [];
+    data.http2.events = data.http2.sent_frames.map(frame => ({ ...frame, direction: "ClientToServer" }));
+    const projected = ui.projectReport(data);
+    assert.equal(projected.partial, true);
+    assert.equal(projected.streamId, null);
+    assert.equal(projected.streams.size, 0);
+    assert.equal(compare(data, data).incomplete, true);
+    assert.equal(compare(data, report(settings([1, 64]))).first.label, "HTTP/2 SETTINGS #1");
+});
+
 test("ambiguous opening blocks and invalid continuations yield unavailable headers", () => {
     const valid = request(1, ":method", "te");
     const left = report(settings(), valid);

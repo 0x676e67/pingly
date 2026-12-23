@@ -1377,11 +1377,13 @@ function renderHttp2Streams(http2) {
         return section;
     }
 
-    const selectedId = state.h2SelectedStreamId ?? http2.current_stream_id;
-    let selected = streams.find(stream => stream.stream_id === selectedId);
-    if (!selected && http2.current_stream_id === undefined) {
-        selected = streams.findLast(stream => stream.method) ?? streams[0];
+    let selectedId = state.h2SelectedStreamId;
+    if (selectedId === null && !state.h2ProbeTimeline) {
+        selectedId = http2.current_stream_id;
     }
+    const selected = selectedId === undefined
+        ? streams.findLast(stream => stream.method) ?? streams[0]
+        : streams.find(stream => stream.stream_id === selectedId);
     state.h2SelectedStreamId = selected?.stream_id ?? null;
 
     const rows = streams.map(function (stream) {
@@ -2114,21 +2116,20 @@ async function runPriorityProbe(protocol, scenario) {
     });
     refreshPriorityProbeViews();
 
+    let data;
+    let observation;
     try {
-        const data = scenario.kind === "navigation"
+        data = scenario.kind === "navigation"
             ? await captureNavigationPriorityProbe(path)
             : await captureFetchPriorityProbe(path, scenario.priority);
-        const observation = extractPriorityObservation(protocol, data, path);
+        observation = extractPriorityObservation(protocol, data, path);
         probes.set(scenario.id, {
             label: scenario.label,
             context: scenario.context,
             status: "ok",
             observation: observation,
         });
-        if (protocol === "http2" && state.data && isObject(data.http2)) {
-            state.h2ProbeTimeline = data.http2;
-            state.h2SelectedStreamId = Number(observation.streamId);
-        } else if (protocol === "http3" && state.data && isObject(data.http3)) {
+        if (protocol === "http3" && state.data && isObject(data.http3)) {
             state.h3ProbeTimeline = data.http3;
             if (observation.streamId !== null) {
                 state.h3SelectedStreamId = String(observation.streamId);
@@ -2144,6 +2145,11 @@ async function runPriorityProbe(protocol, scenario) {
         });
         showToast(message);
     } finally {
+        if (protocol === "http2" && state.data) {
+            // A truncated timeline can still explain why the probe's HEADERS are missing.
+            state.h2ProbeTimeline = isObject(data?.http2) ? data.http2 : null;
+            state.h2SelectedStreamId = observation?.streamId ?? null;
+        }
         state.priorityProbeRunning.delete(probeId);
         refreshPriorityProbeViews();
     }

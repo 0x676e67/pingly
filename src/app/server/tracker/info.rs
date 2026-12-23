@@ -9,7 +9,7 @@ use std::{
 
 use axum::{
     body::Body,
-    http::{header::USER_AGENT, HeaderValue, Method, Request},
+    http::{header::USER_AGENT, uri::Scheme, HeaderValue, Method, Request},
 };
 use pingly::{
     h1::{Http1Head, RequestHead},
@@ -94,17 +94,8 @@ pub struct Http1TrackInfo {
 
 /// HTTP/2 tracking information, including fingerprints and a per-stream timeline.
 pub struct Http2TrackInfo {
-    /// The unhashed Akamai fingerprint derived from the captured client frames.
-    akamai_fingerprint: Box<str>,
-
-    /// The lowercase MD5 digest of the Akamai fingerprint.
-    akamai_fingerprint_hash: Box<str>,
-
-    /// Typed opening-frame sequence in client wire order.
-    h2_text: Box<str>,
-
-    /// Lowercase MD5 digest of the HTTP/2 opening-frame sequence.
-    h2_text_hash: Box<str>,
+    /// A capture can end before the first request supplies fingerprint input.
+    fingerprints: Option<(AkamaiFingerprint, Http2Fingerprint)>,
 
     /// Shared bidirectional frame capture used by all serialized HTTP/2 views.
     capture: Http2Capture,
@@ -398,10 +389,12 @@ struct Http2RequestPseudoHeaders<'a> {
 
 impl<'a> Http2RequestPseudoHeaders<'a> {
     fn matches(&self, other: &Self) -> bool {
-        // http::Uri can normalize the scheme. Keep the original spelling in the capture.
+        // h2 validates the scheme but cannot put it in http::Uri without an authority.
+        // Preserve its original spelling in the captured frame.
         let scheme_matches = match (self.scheme, other.scheme) {
             (Some(left), Some(right)) => left.eq_ignore_ascii_case(right),
-            (None, None) => true,
+            (Some(wire), None) if self.authority.is_none() => Scheme::try_from(wire).is_ok(),
+            (None, None) => self.method == b"CONNECT" && self.protocol.is_none(),
             _ => false,
         };
         scheme_matches
@@ -412,12 +405,33 @@ impl<'a> Http2RequestPseudoHeaders<'a> {
     }
 
     fn from_frame(headers: &'a HeadersFrame) -> Option<Self> {
+        // A rejected field section must not match a retry with the same first
+        // values. RFC 9113 §8.3 permits each request pseudo-field only once.
+        let mut method = None;
+        let mut scheme = None;
+        let mut authority = None;
+        let mut path = None;
+        let mut protocol = None;
+        for field in &headers.headers {
+            let slot = match field.name.as_ref() {
+                b":method" => &mut method,
+                b":scheme" => &mut scheme,
+                b":authority" => &mut authority,
+                b":path" => &mut path,
+                b":protocol" => &mut protocol,
+                name if name.starts_with(b":") => return None,
+                _ => break,
+            };
+            if slot.replace(field.value.as_ref()).is_some() {
+                return None;
+            }
+        }
         Some(Self {
-            method: headers.header_value(b":method")?,
-            scheme: headers.header_value(b":scheme"),
-            authority: headers.header_value(b":authority"),
-            path: headers.header_value(b":path"),
-            protocol: headers.header_value(b":protocol"),
+            method: method?,
+            scheme,
+            authority,
+            path,
+            protocol,
         })
     }
 
@@ -638,7 +652,7 @@ impl Serialize for WebSocketHeaders {
 }
 
 impl Http2TrackInfo {
-    /// Builds HTTP/2 analysis when the captured frames contain fingerprint input.
+    /// A truncated connection history is useful even if no request HEADERS fit.
     fn new(request: Http2RequestCapture, include_connection_history: bool) -> Option<Self> {
         let Http2RequestCapture {
             capture,
@@ -655,19 +669,17 @@ impl Http2TrackInfo {
         };
         let event_count = capture.count();
         let capture_status = capture.status();
-        let akamai = AkamaiFingerprint::from_frames(initial_client_frames(
-            &capture,
-            event_count,
-            stream_id,
-        ))?;
+        let akamai =
+            AkamaiFingerprint::from_frames(initial_client_frames(&capture, event_count, stream_id));
         let fingerprint =
-            Http2Fingerprint::from_frames(client_frames(&capture, event_count, stream_id))?;
+            Http2Fingerprint::from_frames(client_frames(&capture, event_count, stream_id));
+        let fingerprints = akamai.zip(fingerprint);
+        if fingerprints.is_none() && (!include_connection_history || capture_status.is_none()) {
+            return None;
+        }
 
         Some(Self {
-            akamai_fingerprint: akamai.fingerprint,
-            akamai_fingerprint_hash: akamai.hash,
-            h2_text: fingerprint.h2_text,
-            h2_text_hash: fingerprint.h2_text_hash,
+            fingerprints,
             capture,
             event_count,
             capture_status,
@@ -683,17 +695,21 @@ impl Serialize for Http2TrackInfo {
         S: Serializer,
     {
         let streams = summarize_http2_streams(&self.capture, self.event_count, self.stream_id);
-        let fields = 9 + usize::from(self.capture_status.is_some());
+        let fields = 5
+            + usize::from(self.capture_status.is_some())
+            + 4 * usize::from(self.fingerprints.is_some());
         let mut state = serializer.serialize_struct("Http2TrackInfo", fields)?;
         state.serialize_field("current_stream_id", &self.current_stream_id)?;
         state.serialize_field("capture_truncated", &self.capture_status.is_some())?;
         if let Some(status) = &self.capture_status {
             state.serialize_field("capture", status)?;
         }
-        state.serialize_field("akamai_fingerprint", &self.akamai_fingerprint)?;
-        state.serialize_field("akamai_fingerprint_hash", &self.akamai_fingerprint_hash)?;
-        state.serialize_field("h2_text", &self.h2_text)?;
-        state.serialize_field("h2_text_hash", &self.h2_text_hash)?;
+        if let Some((akamai, fingerprint)) = &self.fingerprints {
+            state.serialize_field("akamai_fingerprint", &akamai.fingerprint)?;
+            state.serialize_field("akamai_fingerprint_hash", &akamai.hash)?;
+            state.serialize_field("h2_text", &fingerprint.h2_text)?;
+            state.serialize_field("h2_text_hash", &fingerprint.h2_text_hash)?;
+        }
         state.serialize_field(
             "sent_frames",
             &ClientFrameSequence {
@@ -935,7 +951,7 @@ fn http2_event_matches_request<B>(event: &Http2FrameEvent, request: &Request<B>)
     let fields = headers
         .headers
         .iter()
-        .filter(|field| !field.name.starts_with(b":"));
+        .skip_while(|field| field.name.starts_with(b":"));
     let received = request.headers();
     if fields
         .clone()
@@ -1798,6 +1814,44 @@ mod tests {
     }
 
     #[test]
+    fn http2_host_without_authority_preserves_wire_scheme_and_matches_origin_form() {
+        let capture = Http2Capture::default();
+        let opening = |id, fields: &[u8]| {
+            capture.push(Http2FrameEvent {
+                elapsed_us: 0,
+                direction: Http2FrameDirection::ClientToServer,
+                frame: Http2Frame::try_from((1, 5, id, fields)).unwrap(),
+            });
+        };
+        // Only the last request has a valid pseudo-field section.
+        opening(1, b"\x82\x84\x0f\x17\x0bexample.org");
+        opening(3, b"\x82\x87\x87\x84\x0f\x17\x0bexample.org");
+        opening(5, b"\x82\x87\x84\x0f\x17\x0bexample.org\x88");
+        opening(7, b"\x82\x87\x84\x0f\x17\x0bexample.org");
+        let mut connection = ConnectionTrack::default();
+        connection.set_http2_capture(capture);
+        for (uri, host, matched) in [
+            ("https://example.org/", "example.org", false),
+            ("/", "other.example", false),
+            ("/", "example.org", true),
+        ] {
+            let request = Request::get(uri)
+                .version(Version::HTTP_2)
+                .header("host", host)
+                .body(())
+                .unwrap();
+            let selected = connection.claim_request(&request);
+            let info = protocol_track_info(Track::HTTP2, selected, false).http2;
+            assert_eq!(info.is_some(), matched);
+            if let Some(report) = info {
+                let json = serde_json::to_value(report).unwrap();
+                assert_eq!(json["current_stream_id"], 7);
+                assert_eq!(json["events"][0]["headers"][1]["value"], "https");
+            }
+        }
+    }
+
+    #[test]
     fn http2_retry_skips_rejected_streams_and_matches_duplicate_fields_in_order() {
         let capture = Http2Capture::default();
         let mut connection = ConnectionTrack::default();
@@ -1914,24 +1968,7 @@ mod tests {
         capture.push(Http2FrameEvent {
             elapsed_us: 50,
             direction: Http2FrameDirection::ClientToServer,
-            frame: Http2Frame::Headers(Http2HeadersFrame {
-                frame_type: Http2FrameType::Headers,
-                stream_id: 7,
-                length: 2,
-                headers: vec![
-                    Http2HeaderField {
-                        name: b":path".as_slice().into(),
-                        value: b"/later".as_slice().into(),
-                    },
-                    Http2HeaderField {
-                        name: b":method".as_slice().into(),
-                        value: b"GET".as_slice().into(),
-                    },
-                ],
-                flags: HeadersFlags::from(0x05),
-                priority: None,
-                continuations: Vec::new(),
-            }),
+            frame: Http2Frame::try_from((1, 4, 7, b"\x04\x06/later\x87\x82".as_slice())).unwrap(),
         });
         capture.push(Http2FrameEvent {
             elapsed_us: 55,
@@ -2023,14 +2060,14 @@ mod tests {
         .unwrap();
         let scoped = &scoped["http2"];
         assert_eq!(scoped["current_stream_id"], 7);
-        assert_eq!(scoped["akamai_fingerprint"], "1:65536|00|0|p,m");
-        assert_eq!(scoped["h2_text"], "SETTINGS:1=65536|HEADERS(stream):p,m");
+        assert_eq!(scoped["akamai_fingerprint"], "1:65536|00|0|p,s,m");
+        assert_eq!(scoped["h2_text"], "SETTINGS:1=65536|HEADERS(stream):p,s,m");
         assert_eq!(scoped["sent_frames"].as_array().unwrap().len(), 4);
         assert_eq!(scoped["events"].as_array().unwrap().len(), 5);
         assert_eq!(scoped["streams"].as_array().unwrap().len(), 1);
         assert_eq!(scoped["streams"][0]["stream_id"], 7);
         assert_eq!(scoped["streams"][0]["event_indices"], json!([1, 4]));
-        assert_eq!(scoped["streams"][0]["client_wire_bytes"], 24);
+        assert_eq!(scoped["streams"][0]["client_wire_bytes"], 32);
 
         let mut parser = pingly::h2::FrameParser::default();
         let promise = [0, 0, 5, 5, 0, 0, 0, 0, 1, 0, 0, 0, 2, 0x82];

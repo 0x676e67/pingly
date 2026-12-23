@@ -35,11 +35,17 @@ struct Http2CaptureInner {
     events: boxcar::Vec<Http2FrameEvent>,
 
     /// Opening request HEADERS events not yet handed to Hyper.
-    pending_requests: Mutex<VecDeque<usize>>,
+    pending_requests: Mutex<PendingRequests>,
 
     /// First gap in each direction's timeline.
     client_gap: OnceLock<Http2CaptureGap>,
     server_gap: OnceLock<Http2CaptureGap>,
+}
+
+#[derive(Default)]
+struct PendingRequests {
+    last_stream_id: u32,
+    openings: VecDeque<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -92,48 +98,78 @@ impl Http2Capture {
     }
 
     pub(super) fn push(&self, event: Http2FrameEvent) {
-        // h2 can answer a request (e.g. 431) or reject it before Hyper dispatches it.
-        // A client reset, on the other hand, can still be followed by dispatch.
-        if event.direction == Http2FrameDirection::ServerToClient
-            && matches!(event.frame, Frame::Headers(_) | Frame::RstStream(_))
-        {
-            let stream_id = event.frame.stream_id();
-            self.pending_requests().retain(|&index| {
-                self.get(index)
-                    .is_some_and(|pending| pending.frame.stream_id() != stream_id)
-            });
-        }
-        let opens_request = event.direction == Http2FrameDirection::ClientToServer
-            && matches!(
-                &event.frame,
-                Frame::Headers(headers)
-                    if headers.header_value(b":method").is_some()
-            );
         let event_index = self.0.events.push(event);
-
-        if opens_request {
-            self.pending_requests().push_back(event_index);
+        let Some(event) = self.get(event_index) else {
+            return;
+        };
+        match (event.direction, &event.frame) {
+            (Http2FrameDirection::ClientToServer, Frame::Headers(headers)) => {
+                let mut pending = self.pending_requests();
+                // Only the first HEADERS can open a stream, even if trailers contain
+                // pseudo-fields. https://www.rfc-editor.org/rfc/rfc9113#section-5.1.1
+                if headers.stream_id.is_multiple_of(2)
+                    || headers.stream_id <= pending.last_stream_id
+                {
+                    return;
+                }
+                pending.last_stream_id = headers.stream_id;
+                // h2 rejects this at HEADERS, before dispatch. A length error on
+                // subsequent DATA instead resets a request that is already queued.
+                if headers.flags.contains(frame::HeadersFlagName::EndStream)
+                    && headers
+                        .header_value(b"content-length")
+                        .is_some_and(|value| value.iter().any(|&digit| digit != b'0'))
+                {
+                    return;
+                }
+                if headers.header_value(b":method").is_some() {
+                    pending.openings.push_back(event_index);
+                }
+            }
+            // h2 may respond directly (431) or refuse a stream before dispatch.
+            // Other resets can arrive while Hyper still has the request queued.
+            (Http2FrameDirection::ServerToClient, Frame::Headers(headers)) => {
+                self.discard_request(headers.stream_id);
+            }
+            (Http2FrameDirection::ServerToClient, Frame::RstStream(reset))
+                if reset.error_code.name == frame::ErrorCodeName::RefusedStream =>
+            {
+                self.discard_request(reset.stream_id);
+            }
+            _ => {}
         }
     }
 
-    /// Claims the first matching request and returns its stream identifier.
+    fn discard_request(&self, stream_id: u32) {
+        self.pending_requests().openings.retain(|&index| {
+            self.get(index)
+                .is_some_and(|event| event.frame.stream_id() != stream_id)
+        });
+    }
+
+    /// Claims requests in dispatch order while the server's refusals are observable.
     pub(super) fn claim_request_stream(
         &self,
-        mut predicate: impl FnMut(&Http2FrameEvent) -> bool,
+        predicate: impl Fn(&Http2FrameEvent) -> bool,
     ) -> Option<u32> {
         let mut pending = self.pending_requests();
-        let position = pending
-            .iter()
-            .position(|event_index| self.0.events.get(*event_index).is_some_and(&mut predicate))?;
-        let event_index = pending.remove(position)?;
-
-        self.0
-            .events
-            .get(event_index)
-            .map(|event| event.frame.stream_id())
+        let matches = |&index: &usize| self.get(index).is_some_and(&predicate);
+        let position = pending.openings.iter().position(matches)?;
+        let index = pending.openings.remove(position)?;
+        if self.0.server_gap.get().is_some() {
+            // A missing REFUSED_STREAM can leave a rejected opening ahead of a retry.
+            // Retire indistinguishable candidates together instead of shifting the error
+            // onto the next request. A missing client opening can hide the retry itself.
+            let remaining = pending.openings.len();
+            pending.openings.retain(|index| !matches(index));
+            if pending.openings.len() != remaining || self.0.client_gap.get().is_some() {
+                return None;
+            }
+        }
+        self.get(index).map(|event| event.frame.stream_id())
     }
 
-    fn pending_requests(&self) -> MutexGuard<'_, VecDeque<usize>> {
+    fn pending_requests(&self) -> MutexGuard<'_, PendingRequests> {
         self.0
             .pending_requests
             .lock()
@@ -773,6 +809,50 @@ mod tests {
             capture.get(3).map(|event| &event.frame),
             Some(Frame::Headers(_))
         ));
+    }
+
+    #[test]
+    fn only_dispatchable_opening_headers_can_be_claimed_once() {
+        let capture = Http2Capture::default();
+        let observe = |direction, ty, flags, stream_id, payload: &[u8]| {
+            capture.push(super::Http2FrameEvent {
+                elapsed_us: 0,
+                direction,
+                frame: Frame::try_from((ty, flags, stream_id, payload)).unwrap(),
+            });
+        };
+        // POST / with content-length: 1. Stream 1 ends in its opening HEADERS,
+        // while stream 3 is already queued when the DATA length check fails.
+        let post = b"\x83\x87\x84\x0f\x0d\x01\x31";
+        observe(ClientToServer, 1, 5, 1, post);
+        observe(ClientToServer, 1, 4, 3, post);
+        observe(ClientToServer, 0, 1, 3, &[]);
+        observe(ServerToClient, 3, 0, 3, &1u32.to_be_bytes());
+        observe(ClientToServer, 1, 4, 5, post);
+        observe(ServerToClient, 3, 0, 5, &7u32.to_be_bytes());
+        observe(ClientToServer, 1, 4, 7, post);
+        assert_eq!(capture.claim_request_stream(|_| true), Some(3));
+        assert_eq!(capture.claim_request_stream(|_| true), Some(7));
+        // Even malformed trailers with pseudo-fields must never open a second request.
+        observe(ClientToServer, 1, 5, 7, b"\x82\x87\x84");
+        observe(ClientToServer, 1, 5, 9, b"\x83\x87\x84\x0f\x0d\x02\x30\x30");
+        assert_eq!(capture.claim_request_stream(|_| true), Some(9));
+        assert_eq!(capture.claim_request_stream(|_| true), None);
+        assert_eq!(capture.count(), 9);
+    }
+
+    #[test]
+    fn gaps_in_both_directions_prevent_claiming_a_stale_opening() {
+        let capture = Http2Capture::default();
+        capture.record_gap(ServerToClient, Http2CaptureGap::ByteLimit);
+        capture.push(super::Http2FrameEvent {
+            elapsed_us: 0,
+            direction: ClientToServer,
+            frame: Frame::try_from((1, 5, 1, &[0x82, 0x87, 0x84][..])).unwrap(),
+        });
+        capture.record_gap(ClientToServer, Http2CaptureGap::FrameLimit);
+        assert_eq!(capture.claim_request_stream(|_| true), None);
+        assert_eq!(capture.count(), 1);
     }
 
     #[test]
