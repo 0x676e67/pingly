@@ -2447,26 +2447,35 @@ function projectReport(data) {
     const h2 = data?.http2;
     const events = getHttp2Events(h2);
     const legacy = events.length === 0;
-    const frames = legacy ? getFrames(h2) : events;
-    const usable = frames.length > 0 && frames.every(frame =>
-        isObject(frame) && typeof frame.frame_type === "string" &&
-        (legacy || frame.direction === "ClientToServer" || frame.direction === "ServerToClient")
-    );
-    if ((!report.tls && !report.http && !usable) ||
+    let client = null;
+    let server = null;
+    // A missing direction invalidates both sides. A missing type affects only its sender.
+    if (legacy) {
+        client = typedFrames(getFrames(h2))?.filter(frame =>
+            frame.direction === undefined || frame.direction === "ClientToServer"
+        );
+    } else if (events.every(frame =>
+        frame?.direction === "ClientToServer" || frame?.direction === "ServerToClient"
+    )) {
+        client = typedFrames(getHttp2ClientFrames(h2));
+        server = typedFrames(events.filter(frame => frame.direction === "ServerToClient"));
+    }
+    if ((!report.tls && !report.http && !client && !server) ||
         (h2 != null && !isObject(h2)) ||
         (h2?.events != null && !Array.isArray(h2.events)) ||
         (legacy && h2?.sent_frames != null && !Array.isArray(h2.sent_frames))) {
         throw new Error("Invalid Pingly report");
     }
-    // Uncertain direction invalidates the timeline, not the negotiated versions.
-    if (!usable || (report.http && report.http !== "HTTP/2.0")) {
+    if (report.http && report.http !== "HTTP/2.0") {
         return report;
     }
 
-    const client = legacy
-        ? frames.filter(frame => frame.direction === undefined || frame.direction === "ClientToServer")
-        : getHttp2ClientFrames(h2);
-    report.received = initialSettings(events.filter(frame => frame.direction === "ServerToClient"));
+    if (server) {
+        report.received = initialSettings(server);
+    }
+    if (!client) {
+        return report;
+    }
     report.settings = initialSettings(client, legacy);
     if (client.length > HTTP2_CAPTURE_MAX_FRAMES) {
         report.partial = true;
@@ -2504,6 +2513,13 @@ function projectReport(data) {
         report.streamId = report.streams.keys().next().value;
     }
     return report;
+}
+
+function typedFrames(frames) {
+    if (!frames.length || frames.some(frame => !isObject(frame) || typeof frame.frame_type !== "string")) {
+        return null;
+    }
+    return frames;
 }
 
 function initialSettings(frames, legacy = false) {
@@ -2589,20 +2605,22 @@ function requestFieldOrder(frame, legacy) {
     let sawRegularField = false;
     for (const field of frame.headers) {
         const fieldName = compareFieldName(field, legacy);
-        if (fieldName === null || fieldName === ":status") {
+        if (fieldName === null) {
             return null;
         }
-        // Even hidden regular fields end the pseudo-header section.
-        // <https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3>
-        const isPseudo = fieldName.startsWith(":");
-        if (isPseudo && sawRegularField) {
-            return null;
-        }
-        sawRegularField ||= !isPseudo;
         const name = COMPARE_HEADERS.get(fieldName);
-        if (name) {
-            const group = isPseudo ? pseudo : headers;
-            group.push(name);
+        // Request pseudo-headers must be known, unique and precede even hidden regular fields.
+        // <https://www.rfc-editor.org/rfc/rfc9113.html#section-8.3>
+        if (fieldName.startsWith(":")) {
+            if (sawRegularField || !name || pseudo.includes(name)) {
+                return null;
+            }
+            pseudo.push(name);
+        } else {
+            sawRegularField = true;
+            if (name) {
+                headers.push(name);
+            }
         }
     }
     return { pseudo, headers };
