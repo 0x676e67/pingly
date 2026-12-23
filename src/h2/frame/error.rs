@@ -1,4 +1,4 @@
-//! Protocol errors returned by HTTP/2 frame decoders.
+//! Errors returned by HTTP/2 frame decoders.
 
 /// Errors that can occur during parsing an HTTP/2 frame.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -42,6 +42,10 @@ pub enum FrameError {
     /// See [RFC 9113, Section 4.3](https://www.rfc-editor.org/rfc/rfc9113#section-4.3).
     #[error("the HTTP/2 field block contains invalid HPACK data")]
     CompressionError,
+
+    /// Decoding another field would exceed the parser's local capture budget.
+    #[error("the HTTP/2 decoded header limit was exceeded")]
+    HeaderLimitExceeded,
 
     /// A request is malformed.
     #[error("the HTTP/2 frame payload is malformed")]

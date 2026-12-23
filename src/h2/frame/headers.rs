@@ -1,9 +1,8 @@
 //! HTTP/2 HEADERS and CONTINUATION models, flags, and field-block assembly.
 
-use httlib_hpack::Decoder;
 use serde::{Deserialize, Serialize};
 
-use super::{priority::StreamDependency, FrameError, FrameType};
+use super::{priority::StreamDependency, FrameError, FrameType, HeaderDecoder};
 
 /// A decoded HTTP/2 field, preserving its position in the field section.
 ///
@@ -524,7 +523,7 @@ impl PendingHeaders {
         self.block.push_continuation(flags, stream_id, payload)
     }
 
-    pub(super) fn finish(self, decoder: &mut Decoder<'_>) -> Result<HeadersFrame, FrameError> {
+    pub(super) fn finish(self, decoder: &mut HeaderDecoder) -> Result<HeadersFrame, FrameError> {
         let (headers, continuations) = self.block.decode(decoder)?;
         Ok(HeadersFrame {
             frame_type: FrameType::Headers,
@@ -598,25 +597,30 @@ impl FieldBlock {
 
     pub(super) fn decode(
         mut self,
-        decoder: &mut Decoder<'_>,
+        decoder: &mut HeaderDecoder,
     ) -> Result<(Vec<HeaderField>, Vec<ContinuationFrame>), FrameError> {
-        let mut decoded = Vec::new();
-
-        if decoder.decode(&mut self.bytes, &mut decoded).is_err() {
-            return Err(FrameError::CompressionError);
+        let mut headers = Vec::new();
+        // decode_exact uses the output capacity as its instruction count. A table size
+        // update consumes input without producing a field.
+        let mut decoded = Vec::with_capacity(1);
+        while !self.bytes.is_empty() {
+            decoder
+                .hpack
+                .decode_exact(&mut self.bytes, &mut decoded)
+                .map_err(|_| FrameError::CompressionError)?;
+            for (name, value, _) in decoded.drain(..) {
+                decoder.record_field(&name, &value)?;
+                headers.push(HeaderField {
+                    name: name.into_boxed_slice(),
+                    value: value.into_boxed_slice(),
+                });
+            }
         }
 
-        let mut headers = Vec::with_capacity(decoded.len());
-        for (name, value, _) in decoded {
-            if name == b":" {
-                tracing::warn!("Invalid pseudo-header: {:?}", name);
-                return Err(FrameError::MalformedMessage);
-            }
-
-            headers.push(HeaderField {
-                name: name.into_boxed_slice(),
-                value: value.into_boxed_slice(),
-            });
+        // Finish applying HPACK updates even if a field name is malformed.
+        if headers.iter().any(|field| field.name.as_ref() == b":") {
+            tracing::warn!("pseudo-header name contains only a colon");
+            return Err(FrameError::MalformedMessage);
         }
 
         Ok((headers, self.continuations))
@@ -682,8 +686,7 @@ impl TryFrom<(u8, u32, &[u8])> for HeadersFrame {
             return Err(FrameError::ExpectedContinuation);
         }
 
-        let mut decoder = Decoder::default();
-        pending.finish(&mut decoder)
+        pending.finish(&mut HeaderDecoder::default())
     }
 }
 

@@ -36,9 +36,46 @@ struct Http2CaptureInner {
 
     /// Opening request HEADERS events not yet handed to Hyper.
     pending_requests: Mutex<VecDeque<usize>>,
+
+    /// First gap in each direction's timeline.
+    client_gap: OnceLock<Http2CaptureGap>,
+    server_gap: OnceLock<Http2CaptureGap>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Http2CaptureGap {
+    ByteLimit,
+    FrameLimit,
+    HeaderLimit,
+    ParseError,
+}
+
+#[derive(Serialize)]
+pub(super) struct Http2CaptureStatus {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client: Option<Http2CaptureGap>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    server: Option<Http2CaptureGap>,
+}
+
+// ===== impl Http2Capture =====
+
 impl Http2Capture {
+    fn record_gap(&self, direction: Http2FrameDirection, reason: Http2CaptureGap) {
+        let gap = match direction {
+            Http2FrameDirection::ClientToServer => &self.0.client_gap,
+            Http2FrameDirection::ServerToClient => &self.0.server_gap,
+        };
+        let _ = gap.set(reason);
+    }
+
+    pub(super) fn status(&self) -> Option<Http2CaptureStatus> {
+        let client = self.0.client_gap.get().copied();
+        let server = self.0.server_gap.get().copied();
+        (client.is_some() || server.is_some()).then_some(Http2CaptureStatus { client, server })
+    }
+
     #[inline]
     pub(super) fn count(&self) -> usize {
         self.0.events.count()
@@ -55,6 +92,17 @@ impl Http2Capture {
     }
 
     pub(super) fn push(&self, event: Http2FrameEvent) {
+        // h2 can answer a request (e.g. 431) or reject it before Hyper dispatches it.
+        // A client reset, on the other hand, can still be followed by dispatch.
+        if event.direction == Http2FrameDirection::ServerToClient
+            && matches!(event.frame, Frame::Headers(_) | Frame::RstStream(_))
+        {
+            let stream_id = event.frame.stream_id();
+            self.pending_requests().retain(|&index| {
+                self.get(index)
+                    .is_some_and(|pending| pending.frame.stream_id() != stream_id)
+            });
+        }
         let opens_request = event.direction == Http2FrameDirection::ClientToServer
             && matches!(
                 &event.frame,
@@ -154,16 +202,6 @@ impl Http2CaptureBudget {
         self.bytes >= HTTP2_CAPTURE_MAX_BYTES
     }
 
-    /// Admits one complete wire frame when the event limit has room.
-    fn admit_frame(&mut self) -> bool {
-        if self.frames >= HTTP2_CAPTURE_MAX_FRAMES {
-            return false;
-        }
-
-        self.frames += 1;
-        true
-    }
-
     #[inline]
     fn stop(&mut self) {
         self.stopped = true;
@@ -177,6 +215,9 @@ struct Http2WireCapture {
 
     /// Stateful frame and HPACK decoder for this direction.
     parser: frame::FrameParser,
+
+    /// One entry per peer SETTINGS, including those without HEADER_TABLE_SIZE.
+    pending_table_sizes: VecDeque<Option<u32>>,
 
     /// Whether the expected client connection preface has been consumed.
     preface_complete: bool,
@@ -197,7 +238,8 @@ impl Http2WireCapture {
     fn new(expects_preface: bool) -> Self {
         Self {
             buffer: BytesMut::new(),
-            parser: frame::FrameParser::default(),
+            parser: frame::FrameParser::with_header_limit(HTTP2_CAPTURE_MAX_BYTES),
+            pending_table_sizes: VecDeque::new(),
             preface_complete: !expects_preface,
             budget: Http2CaptureBudget::default(),
         }
@@ -209,24 +251,36 @@ impl Http2WireCapture {
         direction: Http2FrameDirection,
         started_at: Instant,
         capture: &Http2Capture,
-    ) -> Option<u32> {
+        peer: &mut Self,
+    ) {
         if !self.budget.is_active() || bytes.is_empty() {
-            return None;
+            return;
         }
 
         let admitted = self.budget.accept_bytes(bytes.len());
         self.buffer.extend_from_slice(&bytes[..admitted]);
         if !self.consume_preface() {
+            capture.record_gap(direction, Http2CaptureGap::ParseError);
             self.stop();
-            return None;
+            return;
         }
 
-        let mut header_table_size = None;
         while self.preface_complete && !self.buffer.is_empty() {
+            if self.budget.frames == HTTP2_CAPTURE_MAX_FRAMES {
+                capture.record_gap(direction, Http2CaptureGap::FrameLimit);
+                self.stop();
+                return;
+            }
             let (consumed, frame) = match self.parser.parse(&self.buffer) {
                 Ok(outcome) => (outcome.consumed(), outcome.into_frame()),
                 Err(error) => {
                     tracing::debug!(?error, ?direction, "failed to parse captured HTTP/2 frame");
+                    if matches!(error.source, frame::FrameError::HeaderLimitExceeded) {
+                        capture.record_gap(direction, Http2CaptureGap::HeaderLimit);
+                        self.stop();
+                        return;
+                    }
+                    capture.record_gap(direction, Http2CaptureGap::ParseError);
                     (error.consumed, None)
                 }
             };
@@ -235,21 +289,25 @@ impl Http2WireCapture {
             }
             self.buffer.advance(consumed.min(self.buffer.len()));
 
-            if !self.budget.admit_frame() {
-                self.stop();
-                return header_table_size;
-            }
+            self.budget.frames += 1;
             if let Some(mut frame) = frame {
                 if let Frame::Settings(settings) = &frame {
-                    header_table_size = settings
-                        .settings
-                        .iter()
-                        .rev()
-                        .find_map(|setting| match setting.value() {
-                            (1, value) => Some(value),
-                            _ => None,
-                        })
-                        .or(header_table_size);
+                    // The encoder's new limit takes effect on its ACK, before the next
+                    // field block. https://www.rfc-editor.org/rfc/rfc9113#section-4.3.1
+                    if settings.is_ack() {
+                        if let Some(Some(size)) = self.pending_table_sizes.pop_front() {
+                            self.parser.set_max_header_table_size(size);
+                        }
+                    } else if peer.budget.is_active() {
+                        let size =
+                            settings.settings.iter().rev().find_map(|setting| {
+                                match setting.value() {
+                                    (1, value) => Some(value),
+                                    _ => None,
+                                }
+                            });
+                        peer.pending_table_sizes.push_back(size);
+                    }
                 }
                 if let Frame::Data(data) = &mut frame {
                     data.truncate(HTTP2_DATA_PREVIEW_BYTES);
@@ -263,15 +321,15 @@ impl Http2WireCapture {
             }
         }
 
-        if self.budget.byte_limit_reached() || self.budget.frames >= HTTP2_CAPTURE_MAX_FRAMES {
+        // Reaching a limit exactly at a frame boundary does not lose an event.
+        let incomplete = !self.buffer.is_empty() || self.parser.is_waiting_for_continuation();
+        if self.budget.byte_limit_reached() && (admitted < bytes.len() || incomplete) {
+            capture.record_gap(direction, Http2CaptureGap::ByteLimit);
+            self.stop();
+        } else if self.budget.frames == HTTP2_CAPTURE_MAX_FRAMES && incomplete {
+            capture.record_gap(direction, Http2CaptureGap::FrameLimit);
             self.stop();
         }
-
-        header_table_size
-    }
-
-    fn set_max_header_table_size(&mut self, size: u32) {
-        self.parser.set_max_header_table_size(size);
     }
 
     fn consume_preface(&mut self) -> bool {
@@ -294,6 +352,7 @@ impl Http2WireCapture {
     fn stop(&mut self) {
         self.budget.stop();
         self.buffer = BytesMut::new();
+        self.pending_table_sizes.clear();
         self.parser.reset();
     }
 }
@@ -606,14 +665,13 @@ where
         let this = self.project();
         let poll = this.inner.poll_read(cx, buf);
         let new_data = &buf.filled()[len..];
-        if let Some(size) = this.inbound.inspect(
+        this.inbound.inspect(
             new_data,
             Http2FrameDirection::ClientToServer,
             *this.started_at,
             this.capture,
-        ) {
-            this.outbound.set_max_header_table_size(size);
-        }
+            this.outbound,
+        );
 
         poll
     }
@@ -633,14 +691,13 @@ where
         match this.inner.poll_write(cx, buf) {
             Poll::Ready(Ok(written)) => {
                 if let Some(written_bytes) = buf.get(..written) {
-                    if let Some(size) = this.outbound.inspect(
+                    this.outbound.inspect(
                         written_bytes,
                         Http2FrameDirection::ServerToClient,
                         *this.started_at,
                         this.capture,
-                    ) {
-                        this.inbound.set_max_header_table_size(size);
-                    }
+                        this.inbound,
+                    );
                 } else {
                     tracing::debug!(written, available = buf.len(), "invalid AsyncWrite result");
                 }
@@ -665,11 +722,11 @@ where
 mod tests {
     use std::time::Instant;
 
-    use pingly::h2::{Frame, HTTP2_CLIENT_PREFACE};
+    use pingly::h2::{Frame, FrameParser, HTTP2_CLIENT_PREFACE};
 
     use super::{
-        Http2Capture, Http2CaptureBudget, Http2FrameDirection, Http2WireCapture,
-        HTTP2_CAPTURE_MAX_BYTES, HTTP2_CAPTURE_MAX_FRAMES,
+        Http2Capture, Http2CaptureBudget, Http2CaptureGap, Http2FrameDirection::*,
+        Http2WireCapture, HTTP2_CAPTURE_MAX_BYTES, HTTP2_CAPTURE_MAX_FRAMES,
     };
 
     #[test]
@@ -684,11 +741,6 @@ mod tests {
         assert!(budget.byte_limit_reached());
         assert_eq!(budget.accept_bytes(1), 0);
 
-        for _ in 0..HTTP2_CAPTURE_MAX_FRAMES {
-            assert!(budget.admit_frame());
-        }
-        assert!(!budget.admit_frame());
-
         let capture = Http2Capture::default();
         let started_at = Instant::now();
         let settings = [0, 0, 6, 0x04, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0];
@@ -697,42 +749,105 @@ mod tests {
         client_bytes.extend_from_slice(&[0, 0, 2, 0x01, 0x05, 0, 0, 0, 1, 0x82, 0x84]);
 
         let mut client = Http2WireCapture::client();
-        let mut header_table_size = None;
-        for chunk in client_bytes.chunks(7) {
-            header_table_size = client
-                .inspect(
-                    chunk,
-                    Http2FrameDirection::ClientToServer,
-                    started_at,
-                    &capture,
-                )
-                .or(header_table_size);
-        }
         let mut server = Http2WireCapture::server();
-        server.set_max_header_table_size(header_table_size.unwrap());
+        for chunk in client_bytes.chunks(7) {
+            client.inspect(chunk, ClientToServer, started_at, &capture, &mut server);
+        }
+        assert_eq!(capture.claim_request_stream(|_| true), Some(1));
         let headers = [
-            0, 0, 5, 0x01, 0x04, 0, 0, 0, 1, 0x3f, 0xe1, 0xff, 0x03, 0x88,
+            0, 0, 0, 4, 1, 0, 0, 0, 0, 0, 0, 5, 0x01, 0x04, 0, 0, 0, 1, 0x3f, 0xe1, 0xff, 0x03,
+            0x88,
         ];
-        let _ = server.inspect(
-            &headers,
-            Http2FrameDirection::ServerToClient,
-            started_at,
-            &capture,
-        );
+        server.inspect(&headers, ServerToClient, started_at, &capture, &mut client);
 
-        assert_eq!(capture.count(), 3);
+        assert_eq!(capture.count(), 4);
         assert!(matches!(
             capture.get(0).map(|event| &event.frame),
             Some(Frame::Settings(_))
         ));
-        assert_eq!(capture.claim_request_stream(|_| true), Some(1));
         assert_eq!(
-            capture.get(2).map(|event| event.direction),
-            Some(Http2FrameDirection::ServerToClient)
+            capture.get(3).map(|event| event.direction),
+            Some(ServerToClient)
         );
         assert!(matches!(
-            capture.get(2).map(|event| &event.frame),
+            capture.get(3).map(|event| &event.frame),
             Some(Frame::Headers(_))
         ));
+    }
+
+    #[test]
+    fn table_size_changes_wait_for_the_corresponding_settings_ack() {
+        let capture = Http2Capture::default();
+        let now = Instant::now();
+        let mut client = Http2WireCapture::client();
+        let mut server = Http2WireCapture::server();
+        let mut input = HTTP2_CLIENT_PREFACE.to_vec();
+        input.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 0, 0]);
+        input.extend_from_slice(&[0, 0, 6, 4, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0]);
+        client.inspect(&input, ClientToServer, now, &capture, &mut server);
+
+        // The first ACK covers empty SETTINGS. An HPACK size update to 16 is still valid.
+        let ack = [0, 0, 0, 4, 1, 0, 0, 0, 0];
+        let fields = [0, 0, 2, 1, 4, 0, 0, 0, 1, 0x30, 0x88];
+        let response = [ack.as_slice(), &fields].concat();
+        server.inspect(&response, ServerToClient, now, &capture, &mut client);
+        assert!(capture.status().is_none());
+        assert!(matches!(capture.get(3).unwrap().frame, Frame::Headers(_)));
+        // The second ACK lowers the limit to zero before the following HEADERS.
+        server.inspect(&response, ServerToClient, now, &capture, &mut client);
+        assert_eq!(capture.count(), 5);
+        assert_eq!(
+            capture.status().unwrap().server,
+            Some(Http2CaptureGap::ParseError)
+        );
+    }
+
+    #[test]
+    fn capture_reports_only_missing_data_and_keeps_the_peer_active() {
+        let capture = Http2Capture::default();
+        let now = Instant::now();
+        let mut client = Http2WireCapture::client();
+        let mut server = Http2WireCapture::server();
+        let ping = [0, 0, 8, 6, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut input = HTTP2_CLIENT_PREFACE.to_vec();
+        input.extend(ping.repeat(HTTP2_CAPTURE_MAX_FRAMES));
+        client.inspect(&input, ClientToServer, now, &capture, &mut server);
+        assert!(capture.status().is_none());
+        client.inspect(&ping, ClientToServer, now, &capture, &mut server);
+        assert_eq!(capture.count(), HTTP2_CAPTURE_MAX_FRAMES);
+        let snapshot = capture.status().unwrap();
+        assert_eq!(snapshot.client, Some(Http2CaptureGap::FrameLimit));
+
+        server.inspect(&ping, ServerToClient, now, &capture, &mut client);
+        assert_eq!(capture.count(), HTTP2_CAPTURE_MAX_FRAMES + 1);
+        server.budget.bytes = HTTP2_CAPTURE_MAX_BYTES - 1;
+        server.inspect(&ping, ServerToClient, now, &capture, &mut client);
+        assert_eq!(snapshot.server, None);
+        assert_eq!(
+            capture.status().unwrap().server,
+            Some(Http2CaptureGap::ByteLimit)
+        );
+    }
+
+    #[test]
+    fn decoded_header_limit_stops_only_that_direction() {
+        let capture = Http2Capture::default();
+        let mut client = Http2WireCapture::client();
+        let mut server = Http2WireCapture::server();
+        server.parser = FrameParser::with_header_limit(1);
+        let fields = [0, 0, 1, 1, 4, 0, 0, 0, 1, 0x88];
+        server.inspect(
+            &fields,
+            ServerToClient,
+            Instant::now(),
+            &capture,
+            &mut client,
+        );
+        assert_eq!(
+            capture.status().unwrap().server,
+            Some(Http2CaptureGap::HeaderLimit)
+        );
+        assert!(!server.budget.is_active());
+        assert!(client.budget.is_active());
     }
 }

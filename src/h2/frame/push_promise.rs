@@ -1,11 +1,10 @@
 //! HTTP/2 pushed-request field sections.
 
-use httlib_hpack::Decoder;
 use serde::{Deserialize, Serialize};
 
 use super::{
     headers::{validate_continuations, FieldBlock},
-    ContinuationFrame, FrameError, FrameType, HeaderField,
+    ContinuationFrame, FrameError, FrameType, HeaderDecoder, HeaderField,
 };
 
 const END_HEADERS: u8 = 0x04;
@@ -138,7 +137,7 @@ impl PendingPushPromise {
 
     pub(super) fn finish(
         mut self,
-        decoder: &mut Decoder<'_>,
+        decoder: &mut HeaderDecoder,
     ) -> Result<PushPromiseFrame, FrameError> {
         (self.frame.headers, self.frame.continuations) = self.block.decode(decoder)?;
         Ok(self.frame)
@@ -194,7 +193,7 @@ impl TryFrom<(u8, u32, &[u8])> for PushPromiseFrame {
         if !pending.is_complete() {
             return Err(FrameError::ExpectedContinuation);
         }
-        pending.finish(&mut Decoder::default())
+        pending.finish(&mut HeaderDecoder::default())
     }
 }
 
