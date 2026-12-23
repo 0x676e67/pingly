@@ -55,6 +55,24 @@ Options:
   -h, --help  Print help
 ```
 
+## Compare two reports
+
+Save two `/api/all` responses from the same test endpoint. For a connection timeline,
+request `/api/all?connection=reuse`. Open `/#compare` in Pingly and choose a JSON file for
+each side (up to 8 MiB each). When both sides are empty, you can drop two files together
+to load Report A and Report B in order. Select **Try an example** to explore without files.
+
+Select matching request streams when a report contains multiple requests or the capture
+may be incomplete. **Swap reports** moves each report with its selected stream.
+
+Compare highlights the first confirmed difference in negotiated TLS version, HTTP version,
+initial client HTTP/2 SETTINGS, pseudo-header order, or selected request header names, in that
+order. Older reports with only `http2.sent_frames` are supported. Missing sections stay
+unavailable. Server SETTINGS provide context only.
+
+Files are read in the browser. Compare keeps only the displayed protocol data and stream IDs
+in memory. It never uploads the reports or adds them to the live JSON view or downloads.
+
 ## Deployment
 
 The Alpine image is published to `ghcr.io/0x676e67/pingly`. Run it locally with:
