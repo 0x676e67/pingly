@@ -212,6 +212,28 @@ test("a pseudo-header after a visible or hidden regular field invalidates the he
     }
 });
 
+test("unknown and repeated request pseudo-headers make only that block unavailable", () => {
+    const reference = report(settings(), request(1, ":method", ":path", "accept"));
+    for (const extra of [":unknown", ":method", ":path"]) {
+        const opening = request(1, ":method", ":path", extra, "accept");
+        const current = report();
+        current.http2.events = [settings(), opening]
+            .map(frame => ({ ...frame, direction: "ClientToServer" }));
+        const legacy = report(settings(), {
+            ...opening,
+            headers: [":method: GET", ":path: /", extra + ": private", "accept: private"],
+        });
+        for (const data of [current, legacy]) {
+            const result = compare(reference, data);
+            assert.equal(result.first, null);
+            assert.equal(result.incomplete, true);
+            assert.equal(result.groups[1].rows[0].right, "Empty");
+            assert.equal(result.groups[2].rows[0].right, null);
+            assert.equal(result.groups[3].rows[0].right, null);
+        }
+    }
+});
+
 test("select reused request streams independently, without comparing their IDs", () => {
     const left = ui.projectReport(report(settings(), request(1, ":method", "te"), request(3, ":method", "accept")));
     const right = ui.projectReport(report(settings(), request(7, ":method", "accept"), request(9, ":method", "te")));
@@ -272,6 +294,40 @@ test("damaged event metadata does not hide negotiated differences or fall back t
     assert.equal(ui.projectReport(damaged).streams.size, 0);
 });
 
+test("a missing server frame type keeps client SETTINGS and request streams comparable", () => {
+    const reference = sample("chrome_152");
+    const damaged = sample("chrome_152");
+    const events = damaged.http2.events;
+    delete events.find(frame => frame.direction === "ServerToClient").frame_type;
+    const projected = ui.projectReport(damaged);
+    assert.equal(projected.received, null);
+    assert.equal(projected.streamId, 1);
+    const same = compare(reference, damaged);
+    assert.equal(same.first, null);
+    assert.equal(same.incomplete, false);
+
+    const initial = events.find(frame => frame.direction === "ClientToServer");
+    initial.settings[0].HeaderTableSize.value = 1024;
+    const result = compare(reference, damaged);
+    assert.equal(result.first.label, "HTTP/2 SETTINGS #1");
+    assert.equal(result.first.right, "1 = 1024 · HEADER_TABLE_SIZE");
+    assert.equal(result.incomplete, false);
+});
+
+test("a missing client frame type preserves server context without trusting later client frames", () => {
+    const data = report(settings([4, 11]), request(1, ":method"));
+    data.http2.events = [
+        { ...settings([4, 22]), direction: "ServerToClient" },
+        { direction: "ClientToServer" },
+        { ...settings([4, 33]), direction: "ClientToServer" },
+        { ...request(3, ":method"), direction: "ClientToServer" },
+    ];
+    const projected = ui.projectReport(data);
+    assert.equal(projected.received?.[0], "4 = 22 · INITIAL_WINDOW_SIZE");
+    assert.equal(projected.settings, null);
+    assert.equal(projected.streams.size, 0);
+});
+
 test("retain only allowlisted metadata and discard raw field values, identifiers and arbitrary labels", () => {
     const headers = request(1, ":method", ":authority", ":path", "accept", "cookie", "authorization",
         "proxy-authorization", "x-private", "set-cookie", "x-api-key", "accept");
@@ -295,6 +351,7 @@ test("retain only allowlisted metadata and discard raw field values, identifiers
 test("reject invalid documents and malformed frame collections", () => {
     for (const data of [null, [], {}, "private", { http2: { events: "private" } },
         { http2: { sent_frames: [null] } }, { http2: { events: [settings()] } },
+        { http2: { events: [{ direction: "ServerToClient" }] } },
         { http_version: "HTTP/2.0", http2: "private" }]) {
         assert.throws(() => ui.projectReport(data), /Pingly/);
     }
