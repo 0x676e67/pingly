@@ -1165,6 +1165,7 @@
         }
 
         .websocket-control {
+            container-type: inline-size;
             margin-bottom: 1rem;
             padding: 1rem;
             border: 1px solid var(--pingly-border);
@@ -1215,6 +1216,18 @@
 
         .websocket-transport .websocket-endpoint-label {
             margin-bottom: 0;
+        }
+
+        @container (max-width: 52rem) {
+            .websocket-control-row {
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            .websocket-transport,
+            .websocket-connection-actions {
+                flex-wrap: wrap;
+                justify-content: space-between;
+            }
         }
 
         .websocket-status {
@@ -2467,18 +2480,6 @@
                 grid-row: 2;
             }
 
-            .websocket-control-row {
-                grid-template-columns: minmax(0, 1fr);
-            }
-
-            .websocket-transport {
-                justify-content: space-between;
-            }
-
-            .websocket-connection-actions {
-                justify-content: space-between;
-            }
-
             .flex-lg-row {
                 flex-direction: column;
             }
@@ -2875,12 +2876,12 @@
                                         </div>
                                         <div class="websocket-transport">
                                             <span class="websocket-endpoint-label">
-                                                HTTP version
+                                                Preferred HTTP version
                                             </span>
                                             <div
                                                 class="websocket-mode"
                                                 role="group"
-                                                aria-label="WebSocket HTTP version"
+                                                aria-label="Preferred WebSocket HTTP version"
                                             >
                                                 <button
                                                     class="websocket-mode-button active"
@@ -2925,6 +2926,12 @@
                                             </button>
                                         </div>
                                     </div>
+                                    <p
+                                        class="mt-2 mb-0 small text-warning"
+                                        id="websocket-transport-notice"
+                                        role="status"
+                                        hidden
+                                    ></p>
                                 </div>
                             </section>
 

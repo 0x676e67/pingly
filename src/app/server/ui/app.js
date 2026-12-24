@@ -213,6 +213,7 @@ function init() {
     refs.websocketStatus = document.getElementById("websocket-status");
     refs.websocketStatusDot = document.getElementById("websocket-status-dot");
     refs.websocketStatusLabel = document.getElementById("websocket-status-label");
+    refs.websocketTransportNotice = document.getElementById("websocket-transport-notice");
     refs.websocketUrl = document.getElementById("websocket-url");
     refs.websocketConnectButton = document.getElementById("websocket-connect-button");
     refs.websocketAnalysis = document.getElementById("websocket-analysis-content");
@@ -2161,7 +2162,8 @@ function createPriorityProbePath(protocol, id) {
     query.set("priority_protocol", protocol);
     query.set("priority_probe", id);
     query.set("nonce", Date.now().toString(36));
-    return "/api/all?" + query.toString();
+    const path = id === "navigation" ? "/api/priority/navigation" : DEFAULT_JSON_ROUTE;
+    return path + "?" + query.toString();
 }
 
 function withConnectionReuse(path) {
@@ -2246,15 +2248,22 @@ function captureNavigationPriorityProbe(path) {
                 return;
             }
 
+            let documentNode;
             try {
                 const currentPath = popup.location.pathname + popup.location.search;
                 if (currentPath !== path || popup.document.readyState !== "complete") {
                     return;
                 }
-
-                finish(null, parsePriorityProbeDocument(popup.document));
+                documentNode = popup.document;
             } catch (_) {
-                // The response document may still be loading or formatting JSON.
+                // The previous document can become inaccessible during navigation.
+                return;
+            }
+
+            try {
+                finish(null, JSON.parse(documentNode.body.textContent));
+            } catch (_) {
+                finish(new Error("The navigation probe returned an invalid report."));
             }
         }, 80);
 
@@ -2262,17 +2271,6 @@ function captureNavigationPriorityProbe(path) {
             finish(new Error("The navigation priority probe timed out."));
         }, PRIORITY_PROBE_TIMEOUT_MS);
     });
-}
-
-function parsePriorityProbeDocument(documentNode) {
-    const text = documentNode.body ? documentNode.body.textContent.trim() : "";
-    const start = text.indexOf("{");
-    const end = text.lastIndexOf("}");
-    if (start < 0 || end < start) {
-        throw new SyntaxError("The navigation response is not ready.");
-    }
-
-    return JSON.parse(text.slice(start, end + 1));
 }
 
 function recordCurrentPriorityProbes(data, path) {
@@ -3588,6 +3586,10 @@ function renderWebSocket() {
 
 function renderWebSocketState() {
     const inspector = state.websocket;
+    // The WebSocket API leaves HTTP negotiation to the browser. Use the opening
+    // handshake for the result and keep the user's preference for the next attempt.
+    const preferred = WEBSOCKET_TRANSPORT_LABELS[inspector.transport];
+    const negotiated = inspector.httpVersion === "HTTP/2.0" ? "HTTP/2" : inspector.httpVersion;
     const labels = {
         analyzing: "Analyzing connection",
         closed: "Closed",
@@ -3595,9 +3597,14 @@ function renderWebSocketState() {
         connecting: "Connecting",
         error: "Failed",
         idle: "Ready",
-        open: "Connected",
-        preparing: "Preparing " + WEBSOCKET_TRANSPORT_LABELS[inspector.transport],
+        open: negotiated ? "Connected · " + negotiated : "Connected",
+        preparing: "Preparing " + preferred,
     };
+    const mismatch = negotiated && negotiated !== preferred;
+    refs.websocketTransportNotice.hidden = !mismatch;
+    refs.websocketTransportNotice.textContent = mismatch
+        ? "You selected " + preferred + ". The browser negotiated " + negotiated + "."
+        : "";
     refs.websocketStatus.dataset.state = inspector.status;
     refs.websocketStatusLabel.textContent = labels[inspector.status] || "Ready";
     refs.websocketStatus.title = inspector.error;
