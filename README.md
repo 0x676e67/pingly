@@ -55,6 +55,28 @@ Options:
   -h, --help  Print help
 ```
 
+## HTTP/2 stream reports
+
+On HTTP/2, `/api/http2` and `/api/all` show connection-level frames and the current request
+stream. Add `?connection=reuse` to include the captured connection history. The snapshot ends
+before the server sends the report itself. A later request on the same connection can show that
+response. `http2.current_stream_id` identifies the request that produced the report. If Pingly
+cannot match its opening HEADERS, the history reports a null ID and a scoped response omits
+`http2`. If capture stops before the first request HEADERS, the history keeps the available
+events and the cause of truncation. It omits `akamai_fingerprint`, `akamai_fingerprint_hash`,
+`h2_text` and `h2_text_hash` because the opening sequence is incomplete.
+
+Each direction captures up to 512 wire frames, 1 MiB of input and 1 MiB of decoded fields
+(name and value lengths plus 32 bytes per field). DATA previews retain up to 64 bytes per frame.
+When events are missing, `http2.capture_truncated` is true and `http2.capture.client` or
+`http2.capture.server` records the first cause (`frame_limit`, `byte_limit`, `header_limit` or
+`parse_error`). Byte totals for that direction are lower bounds and stream endings may be missing.
+Shortening a DATA preview alone does not truncate the timeline.
+
+After a gap in server frames, Pingly may have missed a stream refusal. If several pending
+requests have identical headers, or both directions have gaps, Pingly leaves the current
+stream unidentified. You can still inspect the captured streams with `?connection=reuse`.
+
 ## Compare two reports
 
 Save two `/api/all` responses from the same test endpoint. For a connection timeline,

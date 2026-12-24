@@ -415,6 +415,16 @@ test("respect per-direction capture limits and keep server context out of client
     assert.equal(compare(data, data).incomplete, false);
     data.http2.events.push(...Array(510).fill({ direction: "ClientToServer", frame_type: "Data" }));
     assert.equal(compare(data, data).incomplete, true);
+    data.http2.capture_truncated = false;
+    assert.equal(compare(data, data).incomplete, false);
+    data.http2.capture_truncated = true;
+    data.http2.capture = { server: "byte_limit" };
+    assert.equal(compare(data, data).incomplete, false);
+    data.http2.capture.client = "header_limit";
+    assert.equal(compare(data, data).incomplete, true);
+    assert.equal(ui.projectReport(data).streamId, null);
+    delete data.http2.capture;
+    delete data.http2.capture_truncated;
     data.http2.events.pop();
     assert.equal(compare(data, data).incomplete, false);
     client[1].flags.raw = 0;
@@ -423,6 +433,30 @@ test("respect per-direction capture limits and keep server context out of client
     data.http2.events = [];
     data.http2.capture_truncated = true;
     assert.equal(compare(data, data).incomplete, true);
+});
+
+test("an unmatched current request does not auto-select another stream in the comparison", () => {
+    const data = report(settings(), request(1, ":method"));
+    for (const id of [null, 3]) {
+        data.http2.current_stream_id = id;
+        assert.equal(ui.projectReport(data).streamId, null);
+        assert.equal(compare(data, data).incomplete, true);
+    }
+});
+
+test("a capture without the first HEADERS retains SETTINGS but cannot establish a match", () => {
+    const data = report(settings([1, 42]));
+    data.http2.current_stream_id = null;
+    data.http2.capture_truncated = true;
+    data.http2.capture = { client: "header_limit" };
+    data.http2.streams = [];
+    data.http2.events = data.http2.sent_frames.map(frame => ({ ...frame, direction: "ClientToServer" }));
+    const projected = ui.projectReport(data);
+    assert.equal(projected.partial, true);
+    assert.equal(projected.streamId, null);
+    assert.equal(projected.streams.size, 0);
+    assert.equal(compare(data, data).incomplete, true);
+    assert.equal(compare(data, report(settings([1, 64]))).first.label, "HTTP/2 SETTINGS #1");
 });
 
 test("ambiguous opening blocks and invalid continuations yield unavailable headers", () => {

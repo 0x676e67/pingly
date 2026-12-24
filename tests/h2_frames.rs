@@ -5,6 +5,65 @@ use pingly::h2::{
 use serde_json::{json, Value};
 
 #[test]
+fn legacy_data_and_priority_updates_match_wire_decoding() {
+    let legacy = json!([
+        {"frame_type": "Unknown", "type_id": 0, "stream_id": 3, "flags": 9,
+         "length": 3, "payload": [1, 65, 0]},
+        {"frame_type": "Unknown", "type_id": 16, "stream_id": 0, "flags": 0,
+         "length": 7, "payload": [0, 0, 0, 3, 117, 61, 49]},
+        {"frame_type": "Unknown", "type_id": 16, "stream_id": 0, "flags": 0,
+         "length": 4, "payload": [0, 0, 0, 3]}
+    ]);
+    let frames = parse_frames(
+        &[
+            wire(0, 9, 3, &[1, 65, 0]),
+            wire(16, 0, 0, b"\0\0\0\x03u=1"),
+            wire(16, 0, 0, &[0, 0, 0, 3]),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_value::<Vec<Frame>>(legacy.clone()).unwrap(),
+        frames
+    );
+    assert!(matches!(&frames[2], Frame::PriorityUpdate(update) if update.priority.is_empty()));
+    let saved = serde_json::to_value(&frames).unwrap();
+    assert_eq!(serde_json::from_value::<Vec<Frame>>(saved).unwrap(), frames);
+
+    let mut invalid = legacy[0].clone();
+    invalid["stream_id"] = json!(0x8000_0000u32);
+    assert!(serde_json::from_value::<Frame>(invalid).is_err());
+}
+
+#[test]
+fn header_limit_counts_decoded_fields_across_sections_and_stops_mid_block() {
+    // The table size update costs nothing. The literal and each reference cost 1 + 1 + 32.
+    let literal = wire(1, 4, 1, &[0x3f, 0x21, 0x40, 1, b'x', 1, b'y']);
+    let promise = wire(5, 0, 1, &[0, 0, 0, 2]);
+    let continuation = wire(9, 4, 1, &[0xbe]);
+    let mut parser = FrameParser::with_header_limit(68);
+    assert!(parser.parse(&literal).unwrap().into_frame().is_some());
+    assert!(parser.parse(&promise).unwrap().into_frame().is_none());
+    assert!(parser.parse(&continuation).unwrap().into_frame().is_some());
+
+    // The invalid HPACK index after the over-budget field must not be decoded.
+    let over_limit = wire(1, 4, 3, &[0xbe, 0x80]);
+    let error = parser.parse(&over_limit).unwrap_err();
+    assert_eq!(error.source, FrameError::HeaderLimitExceeded);
+    assert_eq!(error.consumed, over_limit.len());
+    parser.reset();
+    assert!(parser.parse(&literal).unwrap().into_frame().is_some());
+
+    let mut parser = FrameParser::with_header_limit(67);
+    let _ = parser.parse(&literal).unwrap();
+    let _ = parser.parse(&promise).unwrap();
+    let error = parser.parse(&continuation).unwrap_err();
+    assert_eq!(error.source, FrameError::HeaderLimitExceeded);
+    assert!(!parser.is_waiting_for_continuation());
+}
+
+#[test]
 fn control_frames_preserve_wire_fields_and_legacy_captures_without_changing_fingerprints() {
     let cases: &[(u8, u8, u32, &[u8], Value)] = &[
         (

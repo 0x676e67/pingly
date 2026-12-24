@@ -15,6 +15,7 @@ pub(crate) mod runtime;
 use std::{convert::Infallible, io, net::SocketAddr, time::Duration};
 
 use axum::{body::Body, http::Request, response::Response, Router};
+use hyper::service::Service;
 use pingora_runtime::current_handle;
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::{
@@ -22,7 +23,6 @@ use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinError,
 };
-use tower::Service;
 
 use self::{
     accept::{Accept, DefaultAcceptor},
@@ -243,7 +243,11 @@ mod tcp {
         response::Response,
         Router,
     };
-    use hyper::{body::Incoming, ext::Protocol};
+    use hyper::{
+        body::Incoming,
+        ext::Protocol,
+        service::{service_fn, Service},
+    };
     use hyper_util::{
         rt::{TokioExecutor, TokioIo, TokioTimer},
         server::conn::auto::Builder,
@@ -257,7 +261,7 @@ mod tcp {
         task::{JoinError, JoinSet},
         time::timeout,
     };
-    use tower::{Service, ServiceExt};
+    use tower::ServiceExt;
 
     use super::{
         accept::{Accept, AcceptOutcome},
@@ -267,7 +271,8 @@ mod tcp {
     const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
     pub(super) type ConnectionBuilder = Builder<TokioExecutor>;
-    pub(super) type ConnectInfoService = AddExtension<Router, ConnectInfo<SocketAddr>>;
+    pub(super) type ConnectInfoService =
+        TowerToHyperService<AddExtension<Router, ConnectInfo<SocketAddr>>>;
 
     /// Builds the shared Hyper settings for HTTP/1 and HTTP/2 connections.
     pub(super) fn connection_builder(keep_alive_timeout: u64) -> (ConnectionBuilder, bool) {
@@ -373,7 +378,7 @@ mod tcp {
                             .await
                             .unwrap_or_else(|error| match error {});
 
-                        match acceptor.accept(stream, service).await {
+                        match acceptor.accept(stream, TowerToHyperService::new(service)).await {
                             Ok(AcceptOutcome::Serve { stream, service }) => {
                                 if let Err(error) = serve_connection(
                                     builder,
@@ -423,12 +428,14 @@ mod tcp {
         S::Future: Send + 'static,
     {
         let (close_tx, mut close_rx) = watch::channel(false);
-        let service = tower::service_fn(move |request: Request<Incoming>| {
-            let service = service.clone();
+        let service = service_fn(move |request: Request<Incoming>| {
+            // Claim identical HTTP/2 requests in Hyper's accept order, before the
+            // executor can poll their response futures in a different order.
+            let connection_directive = ConnectionDirective::from_request(&request);
+            let response = service.call(request.map(Body::new));
             let close_tx = close_tx.clone();
             async move {
-                let connection_directive = ConnectionDirective::from_request(&request);
-                let response = service.oneshot(request.map(Body::new)).await?;
+                let response = response.await?;
 
                 if connection_directive.should_close(&response, close_after_first_request) {
                     close_tx.send_replace(true);
@@ -437,7 +444,6 @@ mod tcp {
                 Ok::<_, Infallible>(response)
             }
         });
-        let service = TowerToHyperService::new(service);
         let connection = builder.serve_connection_with_upgrades(TokioIo::new(stream), service);
         tokio::pin!(connection);
         let mut shutting_down = false;
@@ -1751,6 +1757,8 @@ mod quic {
 
 #[cfg(test)]
 mod tests {
+    mod http2;
+
     use std::{
         future::poll_fn,
         io,

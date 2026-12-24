@@ -142,10 +142,10 @@ test("a probe updates the timeline and preserves the original JSON and download"
 
 test("truncated payload counts are lower bounds and empty captures are unknown", () => {
     const ui = loadUI();
-    assert.equal(ui.http3PayloadSize(0, true), "Unknown");
-    assert.equal(ui.http3PayloadSize(99, true), "≥99 B");
-    assert.equal(ui.http3PayloadSize(0, false), "0 B");
-    assert.equal(ui.http3PayloadSize(99, undefined), "99 B");
+    assert.equal(ui.capturedByteSize(0, true), "Unknown");
+    assert.equal(ui.capturedByteSize(99, true), "≥99 B");
+    assert.equal(ui.capturedByteSize(0, false), "0 B");
+    assert.equal(ui.capturedByteSize(99, undefined), "99 B");
 });
 
 test("HTTP/3 distinguishes a cancelled response from a completed one on the same connection", () => {

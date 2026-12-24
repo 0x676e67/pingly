@@ -122,11 +122,14 @@ const CHROMIUM_PRIORITY_BY_WEIGHT = new Map([
     [74, "THROTTLED"],
 ]);
 const HTTP2_UNKNOWN_FRAME_NAMES = new Map([
+    [0x00, "Data"],
+    [0x03, "RstStream"],
     [0x05, "PushPromise"],
     [0x06, "Ping"],
     [0x07, "GoAway"],
     [0x0a, "AltSvc"],
     [0x0c, "Origin"],
+    [0x10, "PriorityUpdate"],
 ]);
 
 const state = {
@@ -141,6 +144,7 @@ const state = {
     },
     priorityProbeRunning: new Set(),
     h2SelectedStreamId: null,
+    h2ProbeTimeline: null,
     h3SelectedStreamId: null,
     h3ProbeTimeline: null,
     proxyAnalysis: null,
@@ -513,6 +517,7 @@ function loadAnalysis(data, requestPath) {
     resetProxyProbe();
     recordCurrentPriorityProbes(data, requestPath);
     state.h2SelectedStreamId = null;
+    state.h2ProbeTimeline = null;
     state.h3SelectedStreamId = data.http3?.current_stream_id?.toString() ?? null;
     state.h3ProbeTimeline = null;
     state.data = data;
@@ -521,11 +526,12 @@ function loadAnalysis(data, requestPath) {
     refs.workspace.hidden = false;
     refs.downloadButton.disabled = false;
 
+    const headers = getRequestHeaders(data, requestPath);
     renderSummary(data);
-    renderNavigationCounts(data);
+    renderNavigationCounts(data, headers);
     renderOverview(data);
     renderTls(data.tls);
-    renderHttp(data);
+    renderHttp(data, headers);
     renderHttp2(data.http2);
     renderHttp3(data.http3, data.tls);
     renderTcp(data.tcp);
@@ -701,7 +707,7 @@ async function selectJsonRoute(path) {
 }
 
 function renderSummary(data) {
-    const frames = getFrames(data.http2);
+    const frames = getHttp2Frames(data.http2);
     const http3Frames = getHttp3FrameCount(data.http3);
 
     setText("summary-address", valueOr(data.address, UNAVAILABLE_LABEL));
@@ -718,12 +724,11 @@ function renderSummary(data) {
     setText("summary-frames", String(frames.length + http3Frames));
 }
 
-function renderNavigationCounts(data) {
-    const headers = getRequestHeaders(data);
+function renderNavigationCounts(data, headers) {
     const ciphers = data.tls && Array.isArray(data.tls.cipher_suites)
         ? data.tls.cipher_suites
         : [];
-    const frames = getFrames(data.http2);
+    const frames = getHttp2Frames(data.http2);
     const http3Settings = getHttp3Settings(data.http3);
     const packets = isObject(data.tcp) && Array.isArray(data.tcp.packets)
         ? data.tcp.packets
@@ -1156,9 +1161,8 @@ function findExtension(tls, name) {
     return null;
 }
 
-function renderHttp(data) {
+function renderHttp(data, headers) {
     const root = document.getElementById("http-content");
-    const headers = getRequestHeaders(data);
     const source = getHeaderSource(data);
 
     const request = createSection("Request", "Request line", source);
@@ -1177,7 +1181,7 @@ function renderHttp(data) {
         headers.length + " entries"
     );
     if (headers.length === 0) {
-        headerSection.append(createEmptyState("No HTTP headers were captured", "rows-3"));
+        headerSection.append(createEmptyState("Headers for this request are unavailable", "rows-3"));
     } else {
         headerSection.append(renderHeaderTable(headers));
     }
@@ -1198,16 +1202,14 @@ function getHeaderSource(data) {
         return "HTTP/3";
     }
 
-    if (getHttp2ClientFrames(data.http2).some(function (frame) {
-        return frame.frame_type === "Headers" && Array.isArray(frame.headers);
-    })) {
+    if (isObject(data.http2)) {
         return "HTTP/2";
     }
 
     return "";
 }
 
-function getRequestHeaders(data) {
+function getRequestHeaders(data, requestPath) {
     if (Array.isArray(data.http1)) {
         return normalizeHeaders(data.http1);
     }
@@ -1221,15 +1223,34 @@ function getRequestHeaders(data) {
         return normalizeHeaders(http3Headers);
     }
 
-    const frames = getHttp2ClientFrames(data.http2);
-    for (let index = frames.length - 1; index >= 0; index -= 1) {
-        const frame = frames[index];
-        if (frame.frame_type === "Headers" && Array.isArray(frame.headers)) {
-            return normalizeHeaders(frame.headers);
-        }
+    return findHttp2Request(data.http2, requestPath)?.headers ?? [];
+}
+
+function findHttp2Request(http2, path) {
+    const id = http2?.current_stream_id;
+    // An explicit null means the server could not identify this request.
+    if (id === null) {
+        return null;
     }
 
-    return [];
+    // Older reports lack a request ID. Only use an unambiguous opening field section.
+    let match = null;
+    for (const frame of getHttp2ClientFrames(http2)) {
+        if (frame.frame_type !== "Headers" || !Array.isArray(frame.headers) ||
+            (id !== undefined && frame.stream_id !== id)) {
+            continue;
+        }
+        const headers = normalizeHeaders(frame.headers);
+        if (!headerValue(headers, ":method") ||
+            (path != null && headerValue(headers, ":path") !== path)) {
+            continue;
+        }
+        if (match) {
+            return null;
+        }
+        match = { frame, headers };
+    }
+    return match;
 }
 
 function normalizeHeaders(headers) {
@@ -1297,13 +1318,15 @@ function renderHttp2(http2) {
         ),
     ]);
 
-    const frames = getFrames(http2);
-    const events = getHttp2Events(http2);
-    const streamSection = renderHttp2Streams(http2);
+    const timeline = state.h2ProbeTimeline ?? http2;
+    const frames = getHttp2Frames(timeline);
+    const events = getHttp2Events(timeline);
+    const streamSection = renderHttp2Streams(timeline);
     const frameSection = createSection(
-        events.length > 0 ? "Bidirectional connection" : "Client connection",
+        state.h2ProbeTimeline ? "Latest priority probe" :
+            events.length > 0 ? "Bidirectional connection" : "Client connection",
         events.length > 0 ? "All frames" : "Sent frames",
-        (events.length > 0 ? events.length : frames.length) + " entries"
+        frames.length + " entries"
     );
     if (events.length > 0) {
         frameSection.append(renderHttp2EventTimeline(events, events.map(function (_, index) {
@@ -1328,23 +1351,40 @@ function renderHttp2Streams(http2) {
     const events = getHttp2Events(http2);
     const streams = getHttp2Streams(http2);
     const section = createSection(
-        "Bidirectional timeline",
-        "Request streams",
+        state.h2ProbeTimeline ? "Latest priority probe" : "Bidirectional timeline",
+        "Streams",
         events.length + " captured events"
     );
+
+    const capture = http2.capture;
+    if (capture) {
+        const reasons = [];
+        if (capture.client) {
+            reasons.push("Client " + capture.client.replaceAll("_", " "));
+        }
+        if (capture.server) {
+            reasons.push("Server " + capture.server.replaceAll("_", " "));
+        }
+        section.append(create(
+            "p",
+            "bg-warning-lt text-warning rounded-2 p-3 mb-3",
+            ["Incomplete capture", ...reasons].join(" · ") + ". Some events and stream endings may be missing."
+        ));
+    }
 
     if (streams.length === 0) {
         section.append(createEmptyState("No HTTP/2 request streams were captured", "git-branch"));
         return section;
     }
 
-    let selected = streams.find(function (stream) {
-        return Number(stream.stream_id) === state.h2SelectedStreamId;
-    });
-    if (!selected) {
-        selected = streams[streams.length - 1];
-        state.h2SelectedStreamId = Number(selected.stream_id);
+    let selectedId = state.h2SelectedStreamId;
+    if (selectedId === null && !state.h2ProbeTimeline) {
+        selectedId = http2.current_stream_id;
     }
+    const selected = selectedId === undefined
+        ? streams.findLast(stream => stream.method) ?? streams[0]
+        : streams.find(stream => stream.stream_id === selectedId);
+    state.h2SelectedStreamId = selected?.stream_id ?? null;
 
     const rows = streams.map(function (stream) {
         const streamId = Number(stream.stream_id);
@@ -1360,7 +1400,7 @@ function renderHttp2Streams(http2) {
         button.setAttribute("aria-pressed", String(active));
         button.addEventListener("click", function () {
             state.h2SelectedStreamId = streamId;
-            renderHttp2(http2);
+            renderHttp2(state.data.http2);
             paintIcons();
         });
 
@@ -1372,9 +1412,9 @@ function renderHttp2Streams(http2) {
                 monoPriorityValue(http2DeclaredPriority(stream.priority)),
                 monoPriorityValue(http2LegacyPriority(stream.priority)),
                 String(Array.isArray(stream.event_indices) ? stream.event_indices.length : 0),
-                formatByteSize(valueOr(stream.client_wire_bytes, 0)) + " / " +
-                    formatByteSize(valueOr(stream.server_wire_bytes, 0)),
-                createHttpStreamState(stream),
+                capturedByteSize(stream.client_wire_bytes, capture?.client) + " / " +
+                    capturedByteSize(stream.server_wire_bytes, capture?.server),
+                createHttp2StreamState(stream, events),
             ],
         };
     });
@@ -1385,6 +1425,14 @@ function renderHttp2Streams(http2) {
             ["", "", "", "", "text-center", "", ""]
         )
     );
+
+    if (!selected) {
+        section.append(createEmptyState(
+            "Current request unavailable. Select a stream to inspect its timeline.",
+            "git-branch"
+        ));
+        return section;
+    }
 
     const timelineHeading = create(
         "div",
@@ -1425,7 +1473,8 @@ function http2DeclaredPriority(priority) {
 
     const updates = Array.isArray(priority.updates) ? priority.updates : [];
     if (updates.length > 0) {
-        return valueOr(updates[updates.length - 1].value, "-") + " (updated)";
+        const value = updates[updates.length - 1].value;
+        return (value === "" ? "Default" : value) + " (updated)";
     }
     return valueOr(priority.header, "-");
 }
@@ -1439,6 +1488,35 @@ function http2LegacyPriority(priority) {
     return "w=" + valueOr(legacy.weight, "-") +
         " dep=" + valueOr(legacy.depends_on, "-") +
         (Number(legacy.exclusive) === 1 ? " exclusive" : "");
+}
+
+// A server can end the response before stopping the upload with NO_ERROR.
+// <https://www.rfc-editor.org/rfc/rfc9113.html#section-8.1>
+function http2StoppedUpload(stream, events) {
+    let responseEnded = false;
+    for (const index of stream.event_indices) {
+        const event = events[index];
+        if (event.frame_type === "RstStream") {
+            return responseEnded && event.direction === "ServerToClient" && event.error_code.id === 0;
+        }
+        if ((event.frame_type === "Headers" || event.frame_type === "Data") && (event.flags.raw & 0x01)) {
+            if (event.direction === "ClientToServer") {
+                return false;
+            }
+            responseEnded = true;
+        }
+    }
+    return false;
+}
+
+function createHttp2StreamState(stream, events) {
+    if (stream.reset && http2StoppedUpload(stream, events)) {
+        return create("span", "badge bg-orange-lt text-orange", "Response sent · NO_ERROR");
+    }
+    if (!stream.reset && !stream.method) {
+        return create("span", "badge bg-secondary-lt text-secondary", "No request seen");
+    }
+    return createHttpStreamState(stream);
 }
 
 function createHttpStreamState(stream) {
@@ -1654,8 +1732,8 @@ function renderHttp3Streams(http3) {
                 createHttp2RequestTarget(stream),
                 monoPriorityValue(http3DeclaredPriority(stream.priority)),
                 String(Array.isArray(stream.event_indices) ? stream.event_indices.length : 0),
-                http3PayloadSize(stream.client_payload_bytes, http3.capture_truncated) + " / " +
-                    http3PayloadSize(stream.server_payload_bytes, http3.capture_truncated),
+                capturedByteSize(stream.client_payload_bytes, http3.capture_truncated) + " / " +
+                    capturedByteSize(stream.server_payload_bytes, http3.capture_truncated),
                 createHttp3StreamState(stream, events),
             ],
         };
@@ -1700,7 +1778,7 @@ function createHttp3StreamState(stream, events) {
     return createHttpStreamState(stream);
 }
 
-function http3PayloadSize(bytes, truncated) {
+function capturedByteSize(bytes, truncated) {
     if (truncated) {
         return bytes > 0 ? "≥" + bytes + " B" : "Unknown";
     }
@@ -2038,21 +2116,20 @@ async function runPriorityProbe(protocol, scenario) {
     });
     refreshPriorityProbeViews();
 
+    let data;
+    let observation;
     try {
-        const data = scenario.kind === "navigation"
+        data = scenario.kind === "navigation"
             ? await captureNavigationPriorityProbe(path)
             : await captureFetchPriorityProbe(path, scenario.priority);
-        const observation = extractPriorityObservation(protocol, data, path);
+        observation = extractPriorityObservation(protocol, data, path);
         probes.set(scenario.id, {
             label: scenario.label,
             context: scenario.context,
             status: "ok",
             observation: observation,
         });
-        if (protocol === "http2" && state.data && isObject(data.http2)) {
-            state.data.http2 = data.http2;
-            state.h2SelectedStreamId = Number(observation.streamId);
-        } else if (protocol === "http3" && state.data && isObject(data.http3)) {
+        if (protocol === "http3" && state.data && isObject(data.http3)) {
             state.h3ProbeTimeline = data.http3;
             if (observation.streamId !== null) {
                 state.h3SelectedStreamId = String(observation.streamId);
@@ -2068,6 +2145,11 @@ async function runPriorityProbe(protocol, scenario) {
         });
         showToast(message);
     } finally {
+        if (protocol === "http2" && state.data) {
+            // A truncated timeline can still explain why the probe's HEADERS are missing.
+            state.h2ProbeTimeline = isObject(data?.http2) ? data.http2 : null;
+            state.h2SelectedStreamId = observation?.streamId ?? null;
+        }
         state.priorityProbeRunning.delete(probeId);
         refreshPriorityProbeViews();
     }
@@ -2219,29 +2301,12 @@ function extractPriorityObservation(protocol, data, path) {
 }
 
 function extractHttp2PriorityObservation(data, path) {
-    const frames = getHttp2ClientFrames(data.http2);
-    let matchedFrame;
-    let matchedHeaders;
-
-    for (let index = frames.length - 1; index >= 0; index -= 1) {
-        const frame = frames[index];
-        if (frame.frame_type !== "Headers" || !Array.isArray(frame.headers)) {
-            continue;
-        }
-
-        const headers = normalizeHeaders(frame.headers);
-        if (priorityHeaderValue(headers, ":path") === path) {
-            matchedFrame = frame;
-            matchedHeaders = headers;
-            break;
-        }
-    }
-
-    if (!matchedFrame) {
+    const match = findHttp2Request(data.http2, path);
+    if (!match) {
         throw new Error("The matching HEADERS frame was not captured.");
     }
-
-    const dependency = isObject(matchedFrame.priority) ? matchedFrame.priority : null;
+    const { frame, headers } = match;
+    const dependency = isObject(frame.priority) ? frame.priority : null;
     let weight = null;
     if (dependency) {
         weight = Number(dependency.weight);
@@ -2254,8 +2319,8 @@ function extractHttp2PriorityObservation(data, path) {
     // <https://www.rfc-editor.org/rfc/rfc7540.html#section-5.3.2>
     const wireWeight = weight === null ? null : weight - 1;
     return {
-        requestContext: priorityRequestContext(matchedHeaders),
-        priorityHeader: priorityHeaderValue(matchedHeaders, "priority"),
+        requestContext: priorityRequestContext(headers),
+        priorityHeader: priorityFieldValue(headers),
         chromiumPriority: weight === null
             ? "Not sent"
             : valueOr(CHROMIUM_PRIORITY_BY_WEIGHT.get(weight), "Other"),
@@ -2263,7 +2328,7 @@ function extractHttp2PriorityObservation(data, path) {
         wireWeight: wireWeight,
         dependsOn: dependency ? dependency.depends_on : null,
         exclusive: dependency ? dependency.exclusive : null,
-        streamId: matchedFrame.stream_id,
+        streamId: frame.stream_id,
     };
 }
 
@@ -2301,7 +2366,7 @@ function extractHttp3PriorityObservation(data, path) {
         }
     }
 
-    if (priorityHeaderValue(headers, ":path") !== path) {
+    if (headerValue(headers, ":path") !== path) {
         throw new Error("The matching HTTP/3 HEADERS frame was not captured.");
     }
 
@@ -2310,22 +2375,26 @@ function extractHttp3PriorityObservation(data, path) {
     // <https://www.rfc-editor.org/rfc/rfc9218.html#section-5>
     return {
         requestContext: priorityRequestContext(headers),
-        priorityHeader: headers
-            .filter((header) => String(header.name).toLowerCase() === "priority")
-            .map((header) => header.value)
-            .join(", "),
+        priorityHeader: priorityFieldValue(headers),
         streamId: matchedStream?.stream_id ?? null,
     };
 }
 
+function priorityFieldValue(headers) {
+    return headers
+        .filter((header) => String(header.name).toLowerCase() === "priority")
+        .map((header) => header.value)
+        .join(", ");
+}
+
 function priorityRequestContext(headers) {
-    const fetchMode = priorityHeaderValue(headers, "sec-fetch-mode") || "-";
+    const fetchMode = headerValue(headers, "sec-fetch-mode") || "-";
     const fetchDestination =
-        priorityHeaderValue(headers, "sec-fetch-dest") || "empty";
+        headerValue(headers, "sec-fetch-dest") || "empty";
     return fetchMode + " / " + fetchDestination;
 }
 
-function priorityHeaderValue(headers, name) {
+function headerValue(headers, name) {
     const normalizedName = name.toLowerCase();
     const header = headers.find(function (candidate) {
         return String(candidate.name).toLowerCase() === normalizedName;
@@ -2401,6 +2470,11 @@ function summarizeFlags(flags) {
     return "";
 }
 
+function getHttp2Frames(http2) {
+    const events = getHttp2Events(http2);
+    return events.length ? events : getFrames(http2);
+}
+
 function getFrames(http2) {
     return isObject(http2) && Array.isArray(http2.sent_frames)
         ? http2.sent_frames
@@ -2414,14 +2488,10 @@ function getHttp2Events(http2) {
 }
 
 function getHttp2ClientFrames(http2) {
-    const events = getHttp2Events(http2);
-    if (events.length === 0) {
-        return getFrames(http2);
-    }
-
-    return events.filter(function (event) {
-        return event.direction === "ClientToServer";
-    });
+    const legacy = getHttp2Events(http2).length === 0;
+    return getHttp2Frames(http2).filter(frame =>
+        frame.direction === "ClientToServer" || (legacy && frame.direction === undefined)
+    );
 }
 
 function getHttp2Streams(http2) {
@@ -2507,8 +2577,14 @@ function projectReport(data) {
         // a later block based on its path or its position in the capture.
         report.streams.set(id, report.streams.has(id) ? null : requestFieldOrder(frame, legacy));
     }
-    report.partial ||= wireFrames >= HTTP2_CAPTURE_MAX_FRAMES ||
-        h2.capture_truncated === true || h2.truncated === true;
+    // Only client frames participate in the comparison. Server frames provide context.
+    const missingClientFrames = h2.capture?.client != null ||
+        (h2.capture_truncated === true && !h2.capture?.server);
+    // Older reports cannot distinguish an exact fit from a truncated timeline.
+    const atLimit = wireFrames === HTTP2_CAPTURE_MAX_FRAMES && typeof h2.capture_truncated !== "boolean";
+    const missingRequest = h2.current_stream_id !== undefined && !report.streams.has(h2.current_stream_id);
+    report.partial ||= missingClientFrames || missingRequest || h2.truncated === true ||
+        wireFrames > HTTP2_CAPTURE_MAX_FRAMES || atLimit;
     if (!report.partial && report.streams.size === 1) {
         report.streamId = report.streams.keys().next().value;
     }

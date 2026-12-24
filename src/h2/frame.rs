@@ -68,11 +68,37 @@ impl PendingFieldSection {
         }
     }
 
-    fn finish(self, decoder: &mut Decoder<'_>) -> Result<Frame, FrameError> {
+    fn finish(self, decoder: &mut HeaderDecoder) -> Result<Frame, FrameError> {
         match self {
             Self::Headers(frame) => frame.finish(decoder).map(Frame::Headers),
             Self::PushPromise(frame) => frame.finish(decoder).map(Frame::PushPromise),
         }
+    }
+}
+
+/// HPACK state and cumulative decoded field size for one wire direction.
+#[derive(Debug, Default)]
+struct HeaderDecoder {
+    hpack: Decoder<'static>,
+    limit: Option<usize>,
+    decoded_size: usize,
+}
+
+// ===== impl HeaderDecoder =====
+
+impl HeaderDecoder {
+    fn record_field(&mut self, name: &[u8], value: &[u8]) -> Result<(), FrameError> {
+        let Some(limit) = self.limit else {
+            return Ok(());
+        };
+        self.decoded_size = self
+            .decoded_size
+            .checked_add(32)
+            .and_then(|size| size.checked_add(name.len()))
+            .and_then(|size| size.checked_add(value.len()))
+            .filter(|size| *size <= limit)
+            .ok_or(FrameError::HeaderLimitExceeded)?;
+        Ok(())
     }
 }
 
@@ -89,17 +115,19 @@ pub struct FrameParser {
 
     // HPACK's dynamic table is a connection-level decoding context. See RFC 7541, Section 2.2:
     // <https://www.rfc-editor.org/rfc/rfc7541#section-2.2>
-    hpack_decoder: Decoder<'static>,
+    header_decoder: HeaderDecoder,
 
     // SETTINGS_HEADER_TABLE_SIZE advertised by the decoder's endpoint.
     hpack_max_dynamic_size: u32,
 }
 
+// ===== impl FrameParser =====
+
 impl Default for FrameParser {
     fn default() -> Self {
         Self {
             pending_field_section: None,
-            hpack_decoder: Decoder::with_dynamic_size(DEFAULT_HEADER_TABLE_SIZE),
+            header_decoder: HeaderDecoder::default(),
             hpack_max_dynamic_size: DEFAULT_HEADER_TABLE_SIZE,
         }
     }
@@ -145,19 +173,32 @@ impl FrameParseOutcome {
     }
 }
 
-/// A malformed complete HTTP/2 frame and its recoverable input position.
+/// An HTTP/2 frame decoding failure and its input position.
 #[derive(Debug, thiserror::Error)]
 #[error("failed to parse the HTTP/2 frame after {consumed} bytes: {source}")]
 pub struct FrameParseError {
-    /// Number of bytes occupied by the malformed frame.
+    /// Number of bytes occupied by the frame that triggered the error.
     pub consumed: usize,
 
-    /// The protocol-level reason the frame was rejected.
+    /// The reason the parser rejected this frame.
     #[source]
     pub source: FrameError,
 }
 
 impl FrameParser {
+    /// Limits the cumulative decoded field size for one direction of a capture.
+    ///
+    /// Each HEADERS or PUSH_PROMISE field costs its uncompressed name and value lengths
+    /// plus 32 bytes, following [RFC 9113, Section 6.5.2](https://www.rfc-editor.org/rfc/rfc9113#section-6.5.2).
+    /// The limit is local to the capture and independent of negotiated SETTINGS.
+    /// The default parser has no cumulative limit.
+    #[must_use]
+    pub fn with_header_limit(limit: usize) -> Self {
+        let mut parser = Self::default();
+        parser.header_decoder.limit = Some(limit);
+        parser
+    }
+
     /// Parses one wire frame from the beginning of `data`.
     ///
     /// Incomplete input is reported as [`FrameParseOutcome::Incomplete`], not
@@ -172,6 +213,9 @@ impl FrameParser {
     ///
     /// Returns [`FrameParseError`] when a complete frame violates its type-specific rules, a
     /// CONTINUATION sequence is invalid, or HPACK decoding fails.
+    ///
+    /// With [`Self::with_header_limit`], [`FrameError::HeaderLimitExceeded`] stops decoding
+    /// mid-block. Stop capture in this direction because HPACK state is no longer synchronized.
     pub fn parse(&mut self, data: &[u8]) -> Result<FrameParseOutcome, FrameParseError> {
         if data.len() < FRAME_HEADER_LEN {
             return Ok(FrameParseOutcome::Incomplete);
@@ -200,11 +244,11 @@ impl FrameParser {
             }),
             Err(source) => {
                 self.pending_field_section = None;
-                // httlib-hpack updates its dynamic table one field at a time. A later decoding
-                // failure can therefore leave partial state, but RFC 9113, Section 4.3 requires
-                // the connection to terminate after COMPRESSION_ERROR:
-                // <https://www.rfc-editor.org/rfc/rfc9113#section-4.3>
-                if matches!(&source, FrameError::CompressionError) {
+                // Abandoning a block partway through leaves the HPACK table out of sync.
+                if matches!(
+                    &source,
+                    FrameError::CompressionError | FrameError::HeaderLimitExceeded
+                ) {
                     self.reset_hpack_decoder();
                 }
 
@@ -216,21 +260,22 @@ impl FrameParser {
         }
     }
 
-    /// Clears any incomplete field section and resets this direction's HPACK table.
+    /// Clears any incomplete field section, resets HPACK, and restores the full header budget.
     #[inline]
     pub fn reset(&mut self) {
         self.pending_field_section = None;
+        self.header_decoder.decoded_size = 0;
         self.reset_hpack_decoder();
     }
 
     /// Applies the peer's `SETTINGS_HEADER_TABLE_SIZE` to subsequent field sections.
     ///
     /// The setting limits the encoder used by the endpoint that receives it, so a bidirectional
-    /// capture applies each direction's value to the opposite HPACK decoder. See
-    /// [RFC 9113, Section 6.5.2](https://www.rfc-editor.org/rfc/rfc9113#section-6.5.2).
+    /// capture applies the value to the opposite HPACK decoder when the encoder acknowledges it.
+    /// See [RFC 9113, Section 4.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-4.3.1).
     pub fn set_max_header_table_size(&mut self, size: u32) {
         self.hpack_max_dynamic_size = size;
-        self.hpack_decoder.set_max_dynamic_size(size);
+        self.header_decoder.hpack.set_max_dynamic_size(size);
     }
 
     /// Returns whether the next frame must be a CONTINUATION frame.
@@ -240,7 +285,7 @@ impl FrameParser {
     }
 
     fn reset_hpack_decoder(&mut self) {
-        self.hpack_decoder = Decoder::with_dynamic_size(self.hpack_max_dynamic_size);
+        self.header_decoder.hpack = Decoder::with_dynamic_size(self.hpack_max_dynamic_size);
     }
 
     fn parse_payload(
@@ -265,7 +310,7 @@ impl FrameParser {
             let Some(pending) = self.pending_field_section.take() else {
                 return Err(FrameError::MalformedMessage);
             };
-            return pending.finish(&mut self.hpack_decoder).map(Some);
+            return pending.finish(&mut self.header_decoder).map(Some);
         }
 
         let pending = match FrameType::from(ty) {
@@ -279,7 +324,7 @@ impl FrameParser {
             _ => return Frame::try_from((ty, flags, stream_id, payload)).map(Some),
         };
         if pending.is_complete() {
-            pending.finish(&mut self.hpack_decoder).map(Some)
+            pending.finish(&mut self.header_decoder).map(Some)
         } else {
             self.pending_field_section = Some(pending);
             Ok(None)
@@ -372,8 +417,8 @@ enum FrameRepr {
     /// A candidate PRIORITY_UPDATE frame representation.
     PriorityUpdate(PriorityUpdateFrame),
 
-    /// A legacy control frame saved before it had a dedicated model.
-    LegacyControl(LegacyControlFrame),
+    /// A frame saved before it had a dedicated model.
+    Legacy(LegacyFrame),
 
     /// A candidate frame representation without type-specific payload decoding.
     Unknown(UnknownFrame),
@@ -409,7 +454,7 @@ impl<'de> Deserialize<'de> for Frame {
             FrameRepr::PriorityUpdate(frame) if frame.frame_type == FrameType::PriorityUpdate => {
                 Self::PriorityUpdate(frame)
             }
-            FrameRepr::LegacyControl(frame) => frame.0,
+            FrameRepr::Legacy(frame) => frame.0,
             FrameRepr::Unknown(frame) if frame.frame_type == FrameType::Unknown => {
                 Self::Unknown(frame)
             }
@@ -551,10 +596,10 @@ pub struct UnknownFrame {
     pub payload: Vec<u8>,
 }
 
-/// Converts saved control frames that do not need a connection's compression context.
+/// Converts saved frames that do not need a connection's compression context.
 #[derive(Deserialize)]
 #[serde(try_from = "UnknownFrameRepr")]
-struct LegacyControlFrame(Frame);
+struct LegacyFrame(Frame);
 
 /// Deserialization shape used to validate a frame retained as unknown.
 #[derive(Deserialize)]
@@ -611,16 +656,19 @@ impl TryFrom<UnknownFrameRepr> for UnknownFrame {
     }
 }
 
-impl TryFrom<UnknownFrameRepr> for LegacyControlFrame {
+impl TryFrom<UnknownFrameRepr> for LegacyFrame {
     type Error = &'static str;
 
     fn try_from(repr: UnknownFrameRepr) -> Result<Self, Self::Error> {
         if repr.frame_type != FrameType::Unknown
-            || !matches!(repr.type_id, 0x03 | 0x06 | 0x07 | 0x0a | 0x0c)
+            || !matches!(repr.type_id, 0x00 | 0x03 | 0x06 | 0x07 | 0x0a | 0x0c | 0x10)
         {
-            return Err("not a legacy HTTP/2 control frame");
+            return Err("not a legacy HTTP/2 frame");
         }
-        if repr.length != repr.payload.len() {
+        if repr.stream_id > 0x7fff_ffff {
+            return Err("legacy frame stream_id must be a 31-bit value");
+        }
+        if repr.length > 0x00ff_ffff || repr.length != repr.payload.len() {
             return Err("legacy frame length does not match its payload");
         }
 
@@ -631,7 +679,7 @@ impl TryFrom<UnknownFrameRepr> for LegacyControlFrame {
             repr.payload.as_slice(),
         ))
         .map(Self)
-        .map_err(|_| "legacy control frame fields are invalid")
+        .map_err(|_| "legacy frame fields are invalid")
     }
 }
 

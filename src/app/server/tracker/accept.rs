@@ -3,16 +3,12 @@
 //! HTTP/2 over TLS uses the `h2` protocol identifier defined by
 //! [RFC 9113, Section 3.2](https://www.rfc-editor.org/rfc/rfc9113#section-3.2).
 
-use std::{
-    io,
-    task::{Context, Poll},
-    time::Instant,
-};
+use std::{io, time::Instant};
 
 use axum::http::Request;
 use futures_util::future::BoxFuture;
+use hyper::service::Service;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tower::Service;
 
 use super::{
     info::ConnectionTrack,
@@ -62,12 +58,7 @@ where
     type Future = S::Future;
 
     #[inline]
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    #[inline]
-    fn call(&mut self, mut request: Request<B>) -> Self::Future {
+    fn call(&self, mut request: Request<B>) -> Self::Future {
         let track = self.connection_track.claim_request(&request);
         request.extensions_mut().insert(track);
         self.inner.call(request)

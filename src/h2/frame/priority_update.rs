@@ -29,7 +29,8 @@ pub struct PriorityUpdateFrame {
     /// Stream whose response priority is being updated.
     pub prioritized_stream_id: u32,
 
-    /// RFC 9218 Priority Field Value carried as ASCII text.
+    /// ASCII Priority Field Value. An empty dictionary restores all defaults
+    /// ([RFC 9218, Section 7](https://www.rfc-editor.org/rfc/rfc9218#section-7)).
     pub priority: Box<str>,
 }
 
@@ -68,8 +69,8 @@ impl TryFrom<PriorityUpdateFrameRepr> for PriorityUpdateFrame {
         if repr.prioritized_stream_id == 0 || repr.prioritized_stream_id > 0x7fff_ffff {
             return Err("PRIORITY_UPDATE target must be a nonzero 31-bit stream ID");
         }
-        if repr.priority.is_empty() || !repr.priority.is_ascii() {
-            return Err("PRIORITY_UPDATE value must be nonempty ASCII text");
+        if !repr.priority.is_ascii() {
+            return Err("PRIORITY_UPDATE value must be ASCII text");
         }
         if 4usize.checked_add(repr.priority.len()) != Some(repr.length) {
             return Err("PRIORITY_UPDATE length does not match its value");
@@ -101,7 +102,7 @@ impl TryFrom<(u8, u32, &[u8])> for PriorityUpdateFrame {
         }
 
         let priority = payload.get(4..).ok_or(FrameError::BadFrameSize)?;
-        if priority.is_empty() || !priority.is_ascii() {
+        if !priority.is_ascii() {
             return Err(FrameError::MalformedMessage);
         }
         let priority = str::from_utf8(priority)
