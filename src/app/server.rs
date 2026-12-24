@@ -1800,6 +1800,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn navigation_probe_serves_the_report_as_plain_text_only_on_its_own_route() {
+        use axum::extract::ConnectInfo;
+
+        use super::tracker::info::ConnectionTrack;
+
+        let router = test_router();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, 443));
+        for version in [axum::http::Version::HTTP_2, axum::http::Version::HTTP_3] {
+            for (path, content_type) in [
+                ("/api/priority/navigation", "text/plain; charset=utf-8"),
+                ("/api/all", "application/json"),
+            ] {
+                let request =
+                    Request::get(format!("{path}?connection=reuse&priority_probe=navigation"))
+                        .version(version)
+                        .extension(ConnectInfo(addr))
+                        .extension(ConnectionTrack::default())
+                        .body(Body::empty())
+                        .unwrap();
+                let directive = super::tcp::ConnectionDirective::from_request(&request);
+                let response = router.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!directive.should_close(&response, true));
+                assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+                if path == "/api/priority/navigation" {
+                    assert_eq!(
+                        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+                        "nosniff"
+                    );
+                    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+                }
+                let bytes = axum::body::to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap();
+                let report: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                assert_eq!(report["http_version"], format!("{version:?}"));
+                assert_eq!(report["method"], "GET");
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn router_rejects_declared_and_streamed_oversized_bodies() {
         let requests = [
             (

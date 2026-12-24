@@ -31,6 +31,7 @@ use crate::{error::Error, Result};
 
 pub(super) const INDEX_PATH: &str = "/";
 const ALL_PATH: &str = "/api/all";
+const NAVIGATION_PATH: &str = "/api/priority/navigation";
 const TLS_PATH: &str = "/api/tls";
 const HTTP1_PATH: &str = "/api/http1";
 const HTTP2_PATH: &str = "/api/http2";
@@ -45,7 +46,7 @@ const LATENCY_PATH: &str = "/api/latency";
 pub(super) fn is_analysis_path(path: &str) -> bool {
     matches!(
         path,
-        ALL_PATH | TLS_PATH | HTTP1_PATH | HTTP2_PATH | HTTP3_PATH | TCP_PATH
+        ALL_PATH | NAVIGATION_PATH | TLS_PATH | HTTP1_PATH | HTTP2_PATH | HTTP3_PATH | TCP_PATH
     )
 }
 
@@ -114,6 +115,12 @@ const PUBLIC_ROUTES: &[PublicRoute] = &[
         method: ANY_METHOD,
         path: ALL_PATH,
         purpose: "Complete analysis",
+        availability: ALWAYS_AVAILABLE,
+    },
+    PublicRoute {
+        method: "GET",
+        path: NAVIGATION_PATH,
+        purpose: "Navigation priority probe (plain text)",
         availability: ALWAYS_AVAILABLE,
     },
     PublicRoute {
@@ -198,6 +205,10 @@ pub(crate) fn router(
 ) -> Router {
     let analysis = Router::new()
         .route(ALL_PATH, any(track))
+        .route(
+            NAVIGATION_PATH,
+            get(track).layer(middleware::map_response(navigation_report)),
+        )
         .route(TLS_PATH, any(tls_track))
         .route(HTTP1_PATH, any(http1_track))
         .route(HTTP2_PATH, any(http2_track))
@@ -231,6 +242,24 @@ pub(crate) fn router(
     };
 
     router
+}
+
+// Firefox opens application/json in a privileged viewer that the opener cannot read.
+// Keep the same report bytes and serve this navigation as a non-executable document.
+async fn navigation_report(mut response: Response) -> Response {
+    if response.status().is_success() {
+        let headers = response.headers_mut();
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        );
+        headers.insert(
+            header::X_CONTENT_TYPE_OPTIONS,
+            HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    response
 }
 
 async fn enforce_request_body_limit(request: Request<Body>, next: Next) -> Response {

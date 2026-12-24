@@ -77,6 +77,18 @@ After a gap in server frames, Pingly may have missed a stream refusal. If severa
 requests have identical headers, or both directions have gaps, Pingly leaves the current
 stream unidentified. You can still inspect the captured streams with `?connection=reuse`.
 
+## Browser probes
+
+**Navigation** opens `/api/priority/navigation?connection=reuse` in a popup to capture
+the priority of a document request. This GET endpoint returns the same report format
+as `/api/all` with a `text/plain` content type so the page can read it in browsers
+with a built-in JSON viewer. Fetch probes continue to use `/api/all` and `application/json`.
+
+In the WebSocket debugger, choose a preferred HTTP version before connecting.
+The browser makes the final choice. Check the connection status and opening headers
+to see whether it used HTTP/1.1 Upgrade or HTTP/2 Extended CONNECT. If the versions
+differ, the debugger shows both and keeps the connection open for messages.
+
 ## Compare two reports
 
 Save two `/api/all` responses from the same test endpoint. For a connection timeline,
