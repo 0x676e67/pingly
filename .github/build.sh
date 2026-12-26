@@ -167,7 +167,7 @@ build_linux_target() {
     build_linux_libpcap "$build_target"
     libpcap_dir="${root}/target/libpcap/${zig_target}/install/lib"
     if LIBPCAP_LIBDIR="$libpcap_dir" LIBPCAP_VER="$libpcap_version" \
-      cargo zigbuild --release --target "${build_target}" --features "server,${feature}"; then
+      cargo zigbuild -p pingly --release --target "${build_target}" --features "server,${feature}"; then
       compress_and_move $build_target
       log "info" "Build ${target} done"
     else
@@ -181,7 +181,7 @@ build_linux_target() {
 build_macos_target() {
   for target in "${macos_target[@]}"; do
     log "info" "Building ${target}..."
-    if CARGO_PROFILE_RELEASE_STRIP=none cargo zigbuild --release --target "${target}" --features server; then
+    if CARGO_PROFILE_RELEASE_STRIP=none cargo zigbuild -p pingly --release --target "${target}" --features server; then
       compress_and_move $target
       log "info" "Build ${target} done"
     else
@@ -195,7 +195,7 @@ build_macos_target() {
 build_windows_target() {
   for target in "${windows_target[@]}"; do
     log "info" "Building ${target}..."
-    if cargo build --release --target "${target}" --features server; then
+    if cargo build -p pingly --release --target "${target}" --features server; then
       compress_and_move $target
       log "info" "Build ${target} done"
     else

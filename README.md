@@ -22,6 +22,9 @@
 Building the Linux server with `--features server` requires Rust 1.100.1 or later for `sdjournal`.
 The library with default features supports Rust 1.96.
 
+To install the server from a checkout, run `cargo install --path ./pingly --features server`
+from the workspace root.
+
 ```bash
 $ pingly -h
 TLS and HTTP/1/2/3 fingerprint analysis server
@@ -143,6 +146,8 @@ Add Pingly to your project:
 pingly = "0.2"
 ```
 
+For a local path dependency, point Cargo to the `pingly/` directory inside the checkout.
+
 The parsers work with captured protocol bytes. For example, a TLS ClientHello can span several TLS
 records:
 
@@ -160,7 +165,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 HTTP/3 parsing expects decrypted QUIC stream bytes; the library does not decrypt UDP packets. See
-the [examples](./examples) for incremental parsing, protocol fingerprints, and saved JSON.
+the [examples](https://github.com/0x676e67/pingly/tree/main/pingly/examples) for incremental parsing,
+protocol fingerprints, and saved JSON.
 
 ## License
 

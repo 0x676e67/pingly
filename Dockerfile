@@ -7,9 +7,10 @@ RUN apk add --no-cache build-base libpcap-dev
 WORKDIR /usr/src/pingly
 
 COPY Cargo.toml ./
-COPY src ./src
+COPY pingly/Cargo.toml ./pingly/
+COPY pingly/src ./pingly/src
 
-RUN cargo build --release --no-default-features --features server,mimalloc
+RUN cargo build -p pingly --release --no-default-features --features server,mimalloc
 
 FROM alpine:3.22 AS runtime
 
