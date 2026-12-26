@@ -8,6 +8,10 @@
 
 **Pingly** inspects TLS, HTTP, QUIC, and TCP traffic as a server or Rust library.
 
+The workspace also includes [`pingly-flow`](https://github.com/0x676e67/pingly/tree/main/pingly-flow),
+an unpublished Rust library for indexing local PCAP and PCAPNG files. It reads packet bytes on demand
+without a capture driver. Run `cargo test -p pingly-flow` from the workspace root to test it.
+
 ## Features
 
 - JA3, JA4, Akamai HTTP/2, HTTP/3, and passive TCP fingerprints

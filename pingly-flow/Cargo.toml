@@ -1,0 +1,15 @@
+[package]
+name = "pingly-flow"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.96"
+license = "Apache-2.0"
+description = "Offline PCAP and PCAPNG indexing for Pingly"
+repository = "https://github.com/0x676e67/pingly"
+publish = false
+
+[dependencies]
+thiserror = "2.0.19"
+
+[dev-dependencies]
+tempfile = "3.27.0"

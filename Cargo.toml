@@ -1,5 +1,5 @@
 [workspace]
-members = ["pingly"]
+members = ["pingly", "pingly-flow"]
 default-members = ["pingly"]
 resolver = "2"
 

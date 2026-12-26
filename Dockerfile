@@ -8,6 +8,8 @@ WORKDIR /usr/src/pingly
 
 COPY Cargo.toml ./
 COPY pingly/Cargo.toml ./pingly/
+COPY pingly-flow/Cargo.toml ./pingly-flow/
+COPY pingly-flow/src/lib.rs ./pingly-flow/src/
 COPY pingly/src ./pingly/src
 
 RUN cargo build -p pingly --release --no-default-features --features server,mimalloc
