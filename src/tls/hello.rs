@@ -4,7 +4,7 @@
 //! for the ClientHello layout and [Section 4.3](https://www.rfc-editor.org/rfc/rfc9846.html#section-4.3)
 //! for its extension block.
 
-use std::{borrow::Cow, collections::HashSet, fmt};
+use std::{borrow::Cow, collections::HashSet, fmt, str::FromStr};
 
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use tls_parser::{TlsCipherSuite as ParsedTlsCipherSuite, TlsExtensionType, TlsMessageHandshake};
@@ -718,6 +718,17 @@ pub struct ProtocolNameError {
 /// RFC 7301 defines protocol names as non-empty opaque byte strings rather than UTF-8 text.
 /// Valid UTF-8 names serialize as JSON strings; other names use an object containing `hex`.
 /// See [RFC 7301, Section 3.1](https://www.rfc-editor.org/rfc/rfc7301.html#section-3.1).
+///
+/// [`FromStr`] uses the input's UTF-8 bytes as-is, just like `TryFrom<&str>`. It does not
+/// decode the hexadecimal output of [`fmt::Display`] for non-UTF-8 names.
+///
+/// ```
+/// use pingly::tls::ProtocolName;
+///
+/// let name = "h2".parse::<ProtocolName>()?;
+/// assert_eq!(name.as_bytes(), b"h2");
+/// # Ok::<(), pingly::tls::ProtocolNameError>(())
+/// ```
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub struct ProtocolName(Box<[u8]>);
 
@@ -844,6 +855,14 @@ impl TryFrom<&str> for ProtocolName {
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::from_bytes(value.as_bytes())
+    }
+}
+
+impl FromStr for ProtocolName {
+    type Err = ProtocolNameError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 
@@ -2699,6 +2718,17 @@ mod tests {
         for invalid in ["0", "00AB", "00gg"] {
             assert!(serde_json::from_value::<HexBytes>(serde_json::json!(invalid)).is_err());
         }
+    }
+
+    #[test]
+    fn protocol_name_parses_literal_utf8_bytes() {
+        let name = "ff78".parse::<ProtocolName>().unwrap();
+        assert_eq!(name.as_bytes(), b"ff78");
+
+        assert_eq!("".parse::<ProtocolName>().unwrap_err().length, 0);
+        assert_eq!("a".repeat(255).parse::<ProtocolName>().unwrap().len(), 255);
+        let too_long = "é".repeat(128);
+        assert_eq!(too_long.parse::<ProtocolName>().unwrap_err().length, 256);
     }
 
     #[test]
