@@ -8,10 +8,6 @@
 
 **Pingly** inspects TLS, HTTP, QUIC, and TCP traffic as a server or Rust library.
 
-The workspace also includes [`pingly-flow`](https://github.com/0x676e67/pingly/tree/main/pingly-flow),
-an unpublished Rust library for indexing local PCAP and PCAPNG files. It reads packet bytes on demand
-without a capture driver. Run `cargo test -p pingly-flow` from the workspace root to test it.
-
 ## Features
 
 - JA3, JA4, Akamai HTTP/2, HTTP/3, and passive TCP fingerprints
@@ -25,9 +21,6 @@ without a capture driver. Run `cargo test -p pingly-flow` from the workspace roo
 
 Building the Linux server with `--features server` requires Rust 1.100.1 or later for `sdjournal`.
 The library with default features supports Rust 1.96.
-
-To install the server from a checkout, run `cargo install --path ./pingly --features server`
-from the workspace root.
 
 ```bash
 $ pingly -h
@@ -150,8 +143,6 @@ Add Pingly to your project:
 pingly = "0.2"
 ```
 
-For a local path dependency, point Cargo to the `pingly/` directory inside the checkout.
-
 The parsers work with captured protocol bytes. For example, a TLS ClientHello can span several TLS
 records:
 
@@ -169,8 +160,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 HTTP/3 parsing expects decrypted QUIC stream bytes; the library does not decrypt UDP packets. See
-the [examples](https://github.com/0x676e67/pingly/tree/main/pingly/examples) for incremental parsing,
-protocol fingerprints, and saved JSON.
+the [examples](./examples) for incremental parsing, protocol fingerprints, and saved JSON.
 
 ## License
 

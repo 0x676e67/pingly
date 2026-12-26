@@ -839,11 +839,6 @@ impl TryFrom<&[u8]> for ProtocolName {
     }
 }
 
-#[allow(
-    unknown_lints,
-    clippy::try_from_instead_of_from_str,
-    reason = "Keep the existing TryFrom API for opaque ALPN names. Clippy before 1.101 lacks this lint."
-)]
 impl TryFrom<&str> for ProtocolName {
     type Error = ProtocolNameError;
 

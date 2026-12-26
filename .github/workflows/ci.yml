@@ -47,11 +47,6 @@ jobs:
         run: |
           cargo clippy --all-targets -- -D warnings
           cargo clippy --all-targets --features server,mimalloc -- -D warnings
-
-      - name: Check offline capture indexing
-        run: |
-          cargo clippy -p pingly-flow --all-targets -- -D warnings
-          cargo test -p pingly-flow
         
   build:
     name: Build
