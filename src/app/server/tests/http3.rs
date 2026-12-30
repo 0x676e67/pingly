@@ -142,6 +142,23 @@ async fn empty_data_after_trailers_is_a_frame_order_error() {
 }
 
 #[tokio::test]
+async fn malformed_trailers_keep_the_http3_message_error() {
+    with_server(async |peer| {
+        let _control = settings(peer).await;
+        // QPACK field section prefix, literal uppercase field name X and empty value.
+        let trailers = [1, 5, 0, 0, 0x21, b'X', 0];
+        let mut response = request(peer, &super::post_headers(0), &trailers).await;
+        let first = response.read_chunk(1, true).await;
+        assert!(
+            matches!(first, Err(quinn::ReadError::Reset(code))
+                if code.into_inner() == Code::H3_MESSAGE_ERROR.value()),
+            "{first:?}"
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn malformed_lengths_reset_only_the_request_stream() {
     with_server(async |peer| {
         let _control = settings(peer).await;

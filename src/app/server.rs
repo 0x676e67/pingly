@@ -1234,11 +1234,17 @@ mod quic {
                 }
                 Ok(Err(body::BodyError::Read(error))) => {
                     tracing::debug!(%error, %remote_addr, "failed to read HTTP/3 request body");
-                    // h3 has already signalled the connection driver to close.
-                    if matches!(error, StreamError::ConnectionError { .. }) {
-                        return close_by_default;
+                    match error {
+                        // h3 has already signalled the connection driver to close.
+                        StreamError::ConnectionError { .. } => return close_by_default,
+                        // h3 stops receiving malformed trailers. Reset the response
+                        // direction with the same code (RFC 9114, Section 4.1.2).
+                        StreamError::StreamError { code, .. } => {
+                            stream.stop_stream(code);
+                            return close_by_default;
+                        }
+                        _ => Some(routes::request_body_read_failed()),
                     }
-                    Some(routes::request_body_read_failed())
                 }
                 Err(_) => Some(routes::request_body_timed_out()),
             }
