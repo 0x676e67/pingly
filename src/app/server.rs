@@ -693,6 +693,7 @@ mod tcp {
 mod quic {
     //! HTTP/3 service over Quinn with decrypted-stream fingerprint capture.
 
+    mod body;
     pub mod crypto;
     pub mod inspect;
 
@@ -707,10 +708,10 @@ mod quic {
 
     use axum::{
         body::Body,
-        http::{HeaderMap, Request, Response, StatusCode},
+        http::{HeaderMap, Method, Request, Response, StatusCode},
         Router,
     };
-    use bytes::{Buf, Bytes, BytesMut};
+    use bytes::{Bytes, BytesMut};
     use h3::error::{Code, StreamError};
     use http_body_util::BodyExt;
     use pingly::{
@@ -754,7 +755,6 @@ mod quic {
         close_by_default: bool,
     }
 
-    const SETTINGS_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
     const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
     const CONNECTION_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
     const CONNECTION_CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -1158,14 +1158,14 @@ mod quic {
     {
         match timeout(
             REQUEST_TIMEOUT,
-            serve_request_inner(
+            body::track_framing(serve_request_inner(
                 resolver,
                 remote_addr,
                 service,
                 capture,
                 client_hello,
                 close_by_default,
-            ),
+            )),
         )
         .await
         {
@@ -1215,65 +1215,60 @@ mod quic {
             }
         };
         let connection_directive = ConnectionDirective::from_request(&request);
+        let is_head = request.method() == Method::HEAD;
         let body_response = if routes::limits_request_body(&request) {
-            if routes::request_body_length_exceeds(request.headers()) {
-                Some(routes::request_body_too_large())
-            } else {
-                match timeout(
-                    routes::REQUEST_BODY_READ_TIMEOUT,
-                    h3_body_within_limit(&mut stream),
-                )
-                .await
-                {
-                    Ok(Ok(true)) => None,
-                    Ok(Ok(false)) => Some(routes::request_body_too_large()),
-                    Ok(Err(error)) => {
-                        tracing::debug!(%error, %remote_addr, "failed to read HTTP/3 request body");
-                        Some(routes::request_body_read_failed())
-                    }
-                    Err(_) => Some(routes::request_body_timed_out()),
+            match timeout(
+                routes::REQUEST_BODY_READ_TIMEOUT,
+                body::read(&mut stream, request.headers()),
+            )
+            .await
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(body::BodyError::TooLarge)) => Some(routes::request_body_too_large()),
+                Ok(Err(body::BodyError::Malformed)) => {
+                    // A mismatched Content-Length is a stream error.
+                    // https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2
+                    stream.stop_sending(Code::H3_MESSAGE_ERROR);
+                    stream.stop_stream(Code::H3_MESSAGE_ERROR);
+                    return close_by_default;
                 }
+                Ok(Err(body::BodyError::Read(error))) => {
+                    tracing::debug!(%error, %remote_addr, "failed to read HTTP/3 request body");
+                    // h3 has already signalled the connection driver to close.
+                    if matches!(error, StreamError::ConnectionError { .. }) {
+                        return close_by_default;
+                    }
+                    Some(routes::request_body_read_failed())
+                }
+                Err(_) => Some(routes::request_body_timed_out()),
             }
         } else {
             None
         };
-        if let Some(response) = body_response {
-            let close_after_response =
-                connection_directive.should_close(&response, close_by_default);
-            if let Err(error) = send_response(stream, response, &capture).await {
-                tracing::debug!(%error, %remote_addr, "failed to serve HTTP/3 response");
+
+        let mut response = if let Some(response) = body_response {
+            response
+        } else {
+            let mut track = ConnectionTrack::default();
+            track.set_tls_version_negotiated(Some(ProtocolVersion::TLSv1_3));
+            if let Some(client_hello) = client_hello {
+                track.set_client_hello_handshake(client_hello);
             }
-            return close_after_response;
-        }
-
-        let mut track = ConnectionTrack::default();
-        track.set_tls_version_negotiated(Some(ProtocolVersion::TLSv1_3));
-        if let Some(client_hello) = client_hello {
-            track.set_client_hello_handshake(client_hello);
-        }
-
-        if let Some(headers) = headers {
-            let settings = capture.settings();
-
-            // Control and request streams can arrive independently. Wait briefly for the mandatory
-            // peer SETTINGS before response analysis. See RFC 9114, Section 7.2.4.2:
-            // <https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2>
-            if timeout(SETTINGS_CAPTURE_TIMEOUT, settings.wait())
-                .await
-                .is_ok()
-            {
+            if let Some(headers) = headers {
                 track.set_http3_capture(capture.clone(), headers);
-            } else {
-                tracing::debug!(%remote_addr, "HTTP/3 SETTINGS capture timed out");
             }
+            let mut request = request.map(|_| Body::empty());
+            request.extensions_mut().insert(track);
+            service
+                .oneshot(request)
+                .await
+                .unwrap_or_else(|error| match error {})
+        };
+        // Early body errors bypass Axum's HEAD handling.
+        // https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.2
+        if is_head {
+            *response.body_mut() = Body::empty();
         }
-
-        let mut request = request.map(|_| Body::empty());
-        request.extensions_mut().insert(track);
-        let response = service
-            .oneshot(request)
-            .await
-            .unwrap_or_else(|error| match error {});
         let response = routes::finalize_response(response);
         let close_after_response = connection_directive.should_close(&response, close_by_default);
 
@@ -1282,23 +1277,6 @@ mod quic {
         }
 
         close_after_response
-    }
-
-    async fn h3_body_within_limit(
-        stream: &mut RequestStream,
-    ) -> std::result::Result<bool, BoxError> {
-        let mut received = 0usize;
-        while let Some(data) = stream.recv_data().await? {
-            let Some(total) = received.checked_add(data.remaining()) else {
-                return Ok(false);
-            };
-            if total > routes::MAX_REQUEST_BODY_SIZE {
-                return Ok(false);
-            }
-            received = total;
-        }
-
-        Ok(true)
     }
 
     async fn send_response(
@@ -1551,7 +1529,7 @@ mod quic {
             upload.write_all(&request).await.unwrap();
             let resolver = h3.accept().await.unwrap().unwrap();
             let before = conn.stats();
-            let serve = super::serve_request_inner(
+            let serve = super::serve_request(
                 resolver,
                 conn.remote_address(),
                 axum::Router::new(),
@@ -1761,6 +1739,7 @@ mod quic {
 mod tests {
     mod http1;
     mod http2;
+    mod http3;
 
     use std::{
         future::poll_fn,
@@ -1969,23 +1948,7 @@ mod tests {
     }
 
     pub(super) fn post_headers(length: usize) -> Vec<u8> {
-        let length = length.to_string();
-        let fields = [
-            (":method", "POST"),
-            (":scheme", "https"),
-            (":authority", "localhost"),
-            (":path", "/api/http3"),
-            ("content-length", length.as_str()),
-        ];
-        let mut block = Vec::new();
-        qpack::encode_stateless(&mut block, fields.into_iter().map(qpack::HeaderField::from))
-            .unwrap();
-        let mut request = vec![1];
-        quinn::VarInt::try_from(block.len())
-            .unwrap()
-            .encode(&mut request);
-        request.extend_from_slice(&block);
-        request
+        http3::headers("POST", "/api/http3", &[&length.to_string()])
     }
 
     pub(super) fn assert_rejection(response: &[u8], status: &str) -> usize {

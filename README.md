@@ -89,6 +89,18 @@ After a gap in server frames, Pingly may have missed a stream refusal. If severa
 requests have identical headers, or both directions have gaps, Pingly leaves the current
 stream unidentified. You can still inspect the captured streams with `?connection=reuse`.
 
+## HTTP/3 requests
+
+On HTTP/3, the report endpoints limit request bodies to 256 KiB and allow 10 seconds
+to read the body. Empty DATA frames do not end the upload. Oversized requests receive 413
+and incomplete uploads that time out receive 408. HEAD responses omit the body, including
+on errors. If `Content-Length` is invalid or disagrees with the DATA byte count, Pingly
+resets that request stream with [`H3_MESSAGE_ERROR`](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1.2).
+
+Only `/api/http3`, `/api/all` and the navigation probe wait for the client's SETTINGS
+to compute the HTTP/3 fingerprint. If SETTINGS are still unavailable after five seconds,
+the report omits the `http3` section.
+
 ## Browser probes
 
 **Navigation** opens `/api/priority/navigation?connection=reuse` in a popup to capture
