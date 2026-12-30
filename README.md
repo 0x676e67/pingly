@@ -55,18 +55,6 @@ Options:
   -h, --help  Print help
 ```
 
-## Analysis requests
-
-The report endpoints accept HTTP methods other than CONNECT. Use `/api/websocket` for
-WebSocket handshakes. A CONNECT request to a report endpoint returns 405 with an
-`Allow` header. The navigation probe accepts GET and HEAD.
-
-The `user_agent` summary is a string when the field contains valid UTF-8 and `null` when
-the field is missing or contains other bytes. The protocol sections retain the original
-field values. On a persistent HTTP/1 connection, `http1` contains the current request's
-headers in their original order and casing. If the capture loses a message boundary,
-Pingly omits `http1` for requests it cannot match.
-
 ## HTTP/2 stream reports
 
 On HTTP/2, `/api/http2` and `/api/all` show connection-level frames and the current request
