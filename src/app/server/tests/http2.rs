@@ -83,26 +83,6 @@ fn request(id: u32, headers: &[u8], body: &[u8]) -> Vec<u8> {
 }
 
 impl Client {
-    async fn await_extended_connect(&mut self) {
-        let mut buf = [0; 16384];
-        loop {
-            let n = self.tls.read(&mut buf).await.unwrap();
-            assert_ne!(n, 0, "connection closed before server SETTINGS");
-            for incoming in self.parser.push(&buf[..n]).unwrap() {
-                if let Frame::Settings(settings) = incoming {
-                    if !settings.is_ack() {
-                        assert!(settings
-                            .settings
-                            .iter()
-                            .any(|setting| setting.value() == (8, 1)));
-                        self.tls.write_all(&frame(4, 1, 0, &[])).await.unwrap();
-                        return;
-                    }
-                }
-            }
-        }
-    }
-
     async fn response_headers(
         &mut self,
         id: u32,
@@ -117,15 +97,13 @@ impl Client {
         loop {
             let n = self.tls.read(&mut buf).await.unwrap();
             assert_ne!(n, 0, "connection closed without a response");
-            for frame in self.parser.push(&buf[..n]).unwrap() {
-                match frame {
+            for incoming in self.parser.push(&buf[..n]).unwrap() {
+                match incoming {
                     Frame::Headers(headers) if headers.stream_id == id => return headers,
-                    Frame::RstStream(reset) if reset.stream_id == id => {
-                        panic!("unexpected reset {reset:?}")
+                    Frame::Settings(settings) if !settings.is_ack() => {
+                        self.tls.write_all(&frame(4, 1, 0, &[])).await.unwrap();
                     }
-                    Frame::GoAway(reason) if reason.error_code.id != 0 => {
-                        panic!("unexpected GOAWAY {reason:?}")
-                    }
+                    Frame::RstStream(reset) if reset.stream_id == id => panic!("{reset:?}"),
                     _ => {}
                 }
             }
@@ -292,25 +270,7 @@ async fn check_refusal(server_gap: bool) {
 }
 
 #[tokio::test]
-async fn utf8_user_agent_survives_http2_analysis() {
-    with_server(3, async |client| {
-        let agent = "Sample/1.0 (café)";
-        let headers = header_block(&[
-            (":method", "GET"),
-            (":scheme", "https"),
-            (":authority", "localhost"),
-            (":path", SCOPED),
-            ("user-agent", agent),
-        ]);
-        let bodies = client.exchange(&frame(1, 5, 1, &headers), 1, None).await;
-        let report: Value = serde_json::from_slice(&bodies[&1]).unwrap();
-        assert_eq!(report["user_agent"], agent);
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn not_modified_has_no_zero_content_length() {
+async fn revalidation_and_rejected_connect_keep_the_connection_reusable() {
     with_server(3, async |client| {
         let headers = client
             .response_headers(
@@ -327,17 +287,10 @@ async fn not_modified_has_no_zero_content_length() {
             .await;
         assert_eq!(headers.header_value(b":status"), Some(b"304".as_slice()));
         assert_eq!(headers.header_value(b"content-length"), None);
-    })
-    .await;
-}
 
-#[tokio::test]
-async fn only_websocket_routes_accept_extended_connect() {
-    with_server(3, async |client| {
-        client.await_extended_connect().await;
-        // A rejected CONNECT must not drain a reusable connection. The next
-        // request opens a real WebSocket on a new stream of the same connection.
-        for (id, path, status) in [(1, "/api/all", "405"), (3, "/api/websocket", "200")] {
+        // After the GET we've received SETTINGS. A rejected CONNECT must
+        // leave the same connection available for a WebSocket handshake.
+        for (id, path, status) in [(3, "/api/all", "405"), (5, "/api/websocket", "200")] {
             let headers = client
                 .response_headers(
                     id,

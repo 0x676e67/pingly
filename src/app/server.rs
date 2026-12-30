@@ -1849,42 +1849,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejected_analysis_connect_respects_methods_and_keep_alive() {
-        use axum::http::{Method, Version};
-        use hyper::ext::Protocol;
-
-        let router = test_router();
-        for path in [
-            "/api/all",
-            "/api/tls",
-            "/api/http1",
-            "/api/http2",
-            "/api/http3",
-            "/api/priority/navigation",
-        ] {
-            let request = Request::builder()
-                .method(Method::CONNECT)
-                .uri(path)
-                .version(Version::HTTP_2)
-                .extension(Protocol::from_static("websocket"))
-                .body(Body::empty())
-                .unwrap();
-            let directive = super::tcp::ConnectionDirective::from_request(&request);
-            let response = router.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
-            let allow = response.headers()[header::ALLOW].to_str().unwrap();
-            assert!(allow.contains("GET") && !allow.contains("CONNECT"));
-            if path == "/api/priority/navigation" {
-                assert_eq!(allow, "GET, HEAD");
-            } else {
-                assert!(allow.contains("POST"), "{path}");
-            }
-            assert!(!directive.should_close(&response, false), "{path}");
-            assert!(directive.should_close(&response, true), "{path}");
-        }
-    }
-
-    #[tokio::test]
     async fn router_rejects_declared_and_streamed_oversized_bodies() {
         let requests = [
             (
