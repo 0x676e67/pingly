@@ -827,7 +827,7 @@ function renderOverview(data) {
                 extractSupportedVersions(tls).join(", ") || UNAVAILABLE_LABEL,
                 true,
             ],
-            ["User-Agent", valueOr(data.user_agent, "Not provided"), false],
+            ["User-Agent", valueOr(data.user_agent, UNAVAILABLE_LABEL), false],
         ])
     );
 
@@ -858,7 +858,11 @@ function createServerRoutesSection() {
 
         return {
             cells: [
-                create("code", "badge font-monospace route-method", route.method),
+                create(
+                    "code",
+                    "badge font-monospace route-method",
+                    route.method === "ANY" ? "Any except CONNECT" : route.method
+                ),
                 path,
                 route.purpose,
                 route.availability,
@@ -1172,7 +1176,7 @@ function renderHttp(data, headers) {
             ["Method", valueOr(data.method, UNAVAILABLE_LABEL), true],
             ["HTTP version", valueOr(data.http_version, UNAVAILABLE_LABEL), true],
             ["Header source", source || UNAVAILABLE_LABEL, true],
-            ["User-Agent", valueOr(data.user_agent, "Not provided"), false],
+            ["User-Agent", valueOr(data.user_agent, UNAVAILABLE_LABEL), false],
         ])
     );
 

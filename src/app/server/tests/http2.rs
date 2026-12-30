@@ -1,6 +1,6 @@
 //! Exercise the inspector, h2 dispatch and request reports over the same TLS connection.
 
-use std::{collections::BTreeMap, net::Ipv4Addr, sync::Arc, time::Duration};
+use std::collections::BTreeMap;
 
 use axum::routing::post;
 use httlib_hpack::Encoder;
@@ -8,6 +8,7 @@ use pingly::h2::{
     frame::{
         ErrorCodeName,
         ErrorCodeName::{ProtocolError, RefusedStream},
+        HeadersFrame,
     },
     Frame, Http2Parser, HTTP2_CLIENT_PREFACE,
 };
@@ -15,16 +16,10 @@ use serde_json::{json, Value};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
-    time::timeout,
 };
-use tokio_rustls::{
-    client::TlsStream,
-    rustls::{crypto::aws_lc_rs, ClientConfig, RootCertStore},
-    TlsConnector,
-};
+use tokio_rustls::client::TlsStream;
 
-use super::{test_acceptor, test_router, Handle, HttpServer};
-use crate::server::TrackAcceptor;
+use super::{test_router, with_tls_server};
 
 const SCOPED: &str = "/api/http2";
 const HISTORY: &str = "/api/http2?connection=reuse";
@@ -35,36 +30,8 @@ struct Client {
 }
 
 async fn with_server(max_streams: u32, check: impl AsyncFnOnce(&mut Client)) {
-    timeout(Duration::from_secs(15), async {
-        let (acceptor, certificate) = test_acceptor();
-        let router = test_router().route("/large", post(|| async { vec![0u8; 1024 * 1024] }));
-        let mut server =
-            HttpServer::bind_tcp((Ipv4Addr::LOCALHOST, 0).into(), router, 60, acceptor)
-                .await
-                .unwrap()
-                .map_acceptor(TrackAcceptor::new);
-        server
-            .tcp_builder
-            .http2()
-            .max_concurrent_streams(max_streams);
-        let address = server.tcp_listener.local_addr().unwrap();
-        let handle = Handle::new();
-        let task = tokio::spawn(server.serve(handle.clone()));
-
-        let mut roots = RootCertStore::empty();
-        roots.add(certificate).unwrap();
-        let mut config = ClientConfig::builder_with_provider(aws_lc_rs::default_provider().into())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        config.alpn_protocols = vec![b"h2".to_vec()];
-        let socket = TcpStream::connect(address).await.unwrap();
-        let mut tls = TlsConnector::from(Arc::new(config))
-            .connect("localhost".try_into().unwrap(), socket)
-            .await
-            .unwrap();
-
+    let router = test_router().route("/large", post(|| async { vec![0u8; 1024 * 1024] }));
+    with_tls_server(b"h2", router, max_streams, async |mut tls| {
         // Allow the large response to finish without waiting for further WINDOW_UPDATEs.
         let mut preface = HTTP2_CLIENT_PREFACE.to_vec();
         preface.extend(frame(4, 0, 0, &[0, 4, 0, 64, 0, 0]));
@@ -75,12 +42,8 @@ async fn with_server(max_streams: u32, check: impl AsyncFnOnce(&mut Client)) {
             parser: Http2Parser::without_preface(),
         };
         check(&mut client).await;
-        drop(client);
-        handle.request_graceful_shutdown();
-        task.await.unwrap().unwrap();
     })
-    .await
-    .expect("HTTP/2 loopback test timed out");
+    .await;
 }
 
 fn frame(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
@@ -92,15 +55,19 @@ fn frame(kind: u8, flags: u8, id: u32, payload: &[u8]) -> Vec<u8> {
 }
 
 fn post_headers(path: &str, authority_field: &str) -> Vec<u8> {
-    let mut encoder = Encoder::default();
-    let mut block = Vec::new();
-    for (name, value) in [
+    header_block(&[
         (":method", "POST"),
         (":scheme", "https"),
         (":path", path),
         (authority_field, "localhost"),
         ("content-length", "1"),
-    ] {
+    ])
+}
+
+fn header_block(fields: &[(&str, &str)]) -> Vec<u8> {
+    let mut encoder = Encoder::default();
+    let mut block = Vec::new();
+    for (name, value) in fields {
         encoder
             .encode(
                 (name.as_bytes().to_vec(), value.as_bytes().to_vec(), 0),
@@ -116,6 +83,55 @@ fn request(id: u32, headers: &[u8], body: &[u8]) -> Vec<u8> {
 }
 
 impl Client {
+    async fn await_extended_connect(&mut self) {
+        let mut buf = [0; 16384];
+        loop {
+            let n = self.tls.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "connection closed before server SETTINGS");
+            for incoming in self.parser.push(&buf[..n]).unwrap() {
+                if let Frame::Settings(settings) = incoming {
+                    if !settings.is_ack() {
+                        assert!(settings
+                            .settings
+                            .iter()
+                            .any(|setting| setting.value() == (8, 1)));
+                        self.tls.write_all(&frame(4, 1, 0, &[])).await.unwrap();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn response_headers(
+        &mut self,
+        id: u32,
+        flags: u8,
+        fields: &[(&str, &str)],
+    ) -> HeadersFrame {
+        self.tls
+            .write_all(&frame(1, flags, id, &header_block(fields)))
+            .await
+            .unwrap();
+        let mut buf = [0; 16384];
+        loop {
+            let n = self.tls.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "connection closed without a response");
+            for frame in self.parser.push(&buf[..n]).unwrap() {
+                match frame {
+                    Frame::Headers(headers) if headers.stream_id == id => return headers,
+                    Frame::RstStream(reset) if reset.stream_id == id => {
+                        panic!("unexpected reset {reset:?}")
+                    }
+                    Frame::GoAway(reason) if reason.error_code.id != 0 => {
+                        panic!("unexpected GOAWAY {reason:?}")
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     async fn exchange(
         &mut self,
         wire: &[u8],
@@ -270,6 +286,83 @@ async fn check_refusal(server_gap: bool) {
                 assert_eq!(h2["capture"]["server"], "byte_limit");
             }
             assert_eq!(h2.get("current_stream_id"), Some(&expected));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn utf8_user_agent_survives_http2_analysis() {
+    with_server(3, async |client| {
+        let agent = "Sample/1.0 (café)";
+        let headers = header_block(&[
+            (":method", "GET"),
+            (":scheme", "https"),
+            (":authority", "localhost"),
+            (":path", SCOPED),
+            ("user-agent", agent),
+        ]);
+        let bodies = client.exchange(&frame(1, 5, 1, &headers), 1, None).await;
+        let report: Value = serde_json::from_slice(&bodies[&1]).unwrap();
+        assert_eq!(report["user_agent"], agent);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn not_modified_has_no_zero_content_length() {
+    with_server(3, async |client| {
+        let headers = client
+            .response_headers(
+                1,
+                5,
+                &[
+                    (":method", "GET"),
+                    (":scheme", "https"),
+                    (":authority", "localhost"),
+                    (":path", "/"),
+                    ("if-none-match", "*"),
+                ],
+            )
+            .await;
+        assert_eq!(headers.header_value(b":status"), Some(b"304".as_slice()));
+        assert_eq!(headers.header_value(b"content-length"), None);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn only_websocket_routes_accept_extended_connect() {
+    with_server(3, async |client| {
+        client.await_extended_connect().await;
+        // A rejected CONNECT must not drain a reusable connection. The next
+        // request opens a real WebSocket on a new stream of the same connection.
+        for (id, path, status) in [(1, "/api/all", "405"), (3, "/api/websocket", "200")] {
+            let headers = client
+                .response_headers(
+                    id,
+                    4,
+                    &[
+                        (":method", "CONNECT"),
+                        (":protocol", "websocket"),
+                        (":scheme", "https"),
+                        (":authority", "localhost"),
+                        (":path", path),
+                        ("sec-websocket-version", "13"),
+                    ],
+                )
+                .await;
+            assert_eq!(
+                headers.header_value(b":status"),
+                Some(status.as_bytes()),
+                "{path}"
+            );
+            if status == "405" {
+                let allow = std::str::from_utf8(headers.header_value(b"allow").unwrap()).unwrap();
+                assert!(allow.contains("GET"));
+                assert!(!allow.contains("CONNECT"));
+                client.tls.write_all(&frame(0, 1, id, &[])).await.unwrap();
+            }
         }
     })
     .await;

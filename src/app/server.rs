@@ -435,7 +435,7 @@ mod tcp {
             let response = service.call(request.map(Body::new));
             let close_tx = close_tx.clone();
             async move {
-                let response = response.await?;
+                let response = routes::finalize_response(response.await?);
 
                 if connection_directive.should_close(&response, close_after_first_request) {
                     close_tx.send_replace(true);
@@ -484,8 +484,8 @@ mod tcp {
     impl ConnectionDirective {
         pub(super) fn from_request<B>(request: &Request<B>) -> Self {
             let path = request.uri().path();
-            let reuse_requested =
-                routes::is_analysis_path(path) && routes::reuses_analysis_connection(request.uri());
+            let analysis = routes::is_analysis_path(path);
+            let reuse_requested = analysis && routes::reuses_analysis_connection(request.uri());
             if matches!(request.version(), Version::HTTP_2 | Version::HTTP_3)
                 && (path == routes::INDEX_PATH || reuse_requested)
             {
@@ -507,6 +507,7 @@ mod tcp {
             }
 
             if request.method() == Method::CONNECT
+                && !analysis
                 && request.extensions().get::<Protocol>().is_some()
             {
                 // An HTTP/2 WebSocket occupies one stream, so graceful shutdown can let that
@@ -1214,7 +1215,7 @@ mod quic {
             }
         };
         let connection_directive = ConnectionDirective::from_request(&request);
-        let body_response = if routes::limits_request_body(request.uri().path()) {
+        let body_response = if routes::limits_request_body(&request) {
             if routes::request_body_length_exceeds(request.headers()) {
                 Some(routes::request_body_too_large())
             } else {
@@ -1273,6 +1274,7 @@ mod quic {
             .oneshot(request)
             .await
             .unwrap_or_else(|error| match error {});
+        let response = routes::finalize_response(response);
         let close_after_response = connection_directive.should_close(&response, close_by_default);
 
         if let Err(error) = send_response(stream, response, &capture).await {
@@ -1757,6 +1759,7 @@ mod quic {
 
 #[cfg(test)]
 mod tests {
+    mod http1;
     mod http2;
 
     use std::{
@@ -1774,11 +1777,15 @@ mod tests {
     use bytes::{Buf, Bytes};
     use quinn_proto::{coding::Codec, crypto::rustls::QuicClientConfig};
     use rcgen::{CertificateParams, KeyPair, SanType};
-    use tokio::time::timeout;
-    use tokio_rustls::rustls::{
-        crypto::aws_lc_rs,
-        pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
-        ClientConfig, RootCertStore, ServerConfig,
+    use tokio::{net::TcpStream, time::timeout};
+    use tokio_rustls::{
+        client::TlsStream,
+        rustls::{
+            crypto::aws_lc_rs,
+            pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+            ClientConfig, RootCertStore, ServerConfig,
+        },
+        TlsConnector,
     };
     use tower::ServiceExt;
 
@@ -1842,6 +1849,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rejected_analysis_connect_respects_methods_and_keep_alive() {
+        use axum::http::{Method, Version};
+        use hyper::ext::Protocol;
+
+        let router = test_router();
+        for path in [
+            "/api/all",
+            "/api/tls",
+            "/api/http1",
+            "/api/http2",
+            "/api/http3",
+            "/api/priority/navigation",
+        ] {
+            let request = Request::builder()
+                .method(Method::CONNECT)
+                .uri(path)
+                .version(Version::HTTP_2)
+                .extension(Protocol::from_static("websocket"))
+                .body(Body::empty())
+                .unwrap();
+            let directive = super::tcp::ConnectionDirective::from_request(&request);
+            let response = router.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED, "{path}");
+            let allow = response.headers()[header::ALLOW].to_str().unwrap();
+            assert!(allow.contains("GET") && !allow.contains("CONNECT"));
+            if path == "/api/priority/navigation" {
+                assert_eq!(allow, "GET, HEAD");
+            } else {
+                assert!(allow.contains("POST"), "{path}");
+            }
+            assert!(!directive.should_close(&response, false), "{path}");
+            assert!(directive.should_close(&response, true), "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn router_rejects_declared_and_streamed_oversized_bodies() {
         let requests = [
             (
@@ -1874,7 +1917,7 @@ mod tests {
         path: &str,
     ) -> (serde_json::Value, usize) {
         let request = Request::get(format!("https://localhost:{port}{path}"))
-            .header(header::USER_AGENT, "pingly-http3-integration")
+            .header(header::USER_AGENT, "Sample/1.0 (café)".as_bytes())
             .body(())
             .expect("HTTP/3 request should build");
         let mut stream = send_request
@@ -2023,6 +2066,7 @@ mod tests {
         let (analysis, body_len) =
             get_http3_analysis(&mut send_request, server_addr.port(), "/api/http3").await;
         assert_eq!(analysis["http_version"], "HTTP/3.0");
+        assert_eq!(analysis["user_agent"], "Sample/1.0 (café)");
         assert!(analysis["http3"]["h3_text"].is_string());
         assert!(analysis["http3"]["events"]
             .as_array()
@@ -2179,6 +2223,17 @@ mod tests {
             .any(|event| event["stream_id"] == http3["current_stream_id"]
                 && event["frame_type"] == "Headers"));
 
+        let request = Request::get(format!("https://localhost:{}/", server_addr.port()))
+            .header(header::IF_NONE_MATCH, "*")
+            .body(())
+            .unwrap();
+        let mut conditional = send_request.send_request(request).await.unwrap();
+        conditional.finish().await.unwrap();
+        let response = conditional.recv_response().await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        assert!(!response.headers().contains_key(header::CONTENT_LENGTH));
+        assert!(conditional.recv_data().await.unwrap().is_none());
+
         drop(send_request);
         handle.request_graceful_shutdown();
         transport_handle.close(quinn::VarInt::from_u32(0x100), b"test complete");
@@ -2220,7 +2275,43 @@ mod tests {
         (RustlsAcceptor::new(config), certificate_der)
     }
 
-    pub(super) fn test_client_config(certificate: CertificateDer<'static>) -> quinn::ClientConfig {
+    async fn with_tls_server(
+        alpn: &[u8],
+        router: axum::Router,
+        max_streams: u32,
+        check: impl AsyncFnOnce(TlsStream<TcpStream>),
+    ) {
+        timeout(Duration::from_secs(15), async {
+            let (acceptor, certificate) = test_acceptor();
+            let mut server =
+                HttpServer::bind_tcp((Ipv4Addr::LOCALHOST, 0).into(), router, 60, acceptor)
+                    .await
+                    .unwrap()
+                    .map_acceptor(super::TrackAcceptor::new);
+            server
+                .tcp_builder
+                .http2()
+                .max_concurrent_streams(max_streams);
+            let address = server.tcp_listener.local_addr().unwrap();
+            let handle = Handle::new();
+            let task = tokio::spawn(server.serve(handle.clone()));
+
+            let config = tls_client_config(certificate, alpn);
+            let socket = TcpStream::connect(address).await.unwrap();
+            let tls = TlsConnector::from(Arc::new(config))
+                .connect("localhost".try_into().unwrap(), socket)
+                .await
+                .unwrap();
+            assert_eq!(tls.get_ref().1.alpn_protocol(), Some(alpn));
+            check(tls).await;
+            handle.request_graceful_shutdown();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .expect("TLS loopback test timed out");
+    }
+
+    fn tls_client_config(certificate: CertificateDer<'static>, alpn: &[u8]) -> ClientConfig {
         let mut roots = RootCertStore::empty();
         roots
             .add(certificate)
@@ -2230,8 +2321,12 @@ mod tests {
             .expect("provider should support the default TLS versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
-        config.alpn_protocols = vec![b"h3".to_vec()];
-        let config = QuicClientConfig::try_from(config)
+        config.alpn_protocols = vec![alpn.to_vec()];
+        config
+    }
+
+    pub(super) fn test_client_config(certificate: CertificateDer<'static>) -> quinn::ClientConfig {
+        let config = QuicClientConfig::try_from(tls_client_config(certificate, b"h3"))
             .expect("rustls client configuration should support QUIC");
 
         quinn::ClientConfig::new(Arc::new(config))

@@ -3,14 +3,15 @@
 //! HTTP/2 over TLS uses the `h2` protocol identifier defined by
 //! [RFC 9113, Section 3.2](https://www.rfc-editor.org/rfc/rfc9113#section-3.2).
 
-use std::{io, time::Instant};
+use std::{io, sync::Arc, time::Instant};
 
-use axum::http::Request;
+use axum::http::{Request, Version};
 use futures_util::future::BoxFuture;
 use hyper::service::Service;
 use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
+    http1::Http1Capture,
     info::ConnectionTrack,
     inspector::{Http1Inspector, Http2Inspector, Inspector, TlsInspector},
 };
@@ -38,19 +39,14 @@ pub struct TrackService<S> {
 
     /// Metadata shared by requests accepted on this connection.
     connection_track: ConnectionTrack,
-}
 
-impl<S> TrackService<S> {
-    fn new(inner: S, connection_track: ConnectionTrack) -> Self {
-        Self {
-            inner,
-            connection_track,
-        }
-    }
+    /// Read-ahead shared only while Hyper is serving HTTP/1 on this connection.
+    http1: Option<Arc<Http1Capture>>,
 }
 
 impl<S, B> Service<Request<B>> for TrackService<S>
 where
+    B: hyper::body::Body,
     S: Service<Request<B>>,
 {
     type Response = S::Response;
@@ -59,7 +55,14 @@ where
 
     #[inline]
     fn call(&self, mut request: Request<B>) -> Self::Future {
-        let track = self.connection_track.claim_request(&request);
+        let mut track = self.connection_track.claim_request(&request);
+        if let (Some(capture), Version::HTTP_10 | Version::HTTP_11) =
+            (&self.http1, request.version())
+        {
+            if let Some(head) = capture.claim(request.body().size_hint().exact()) {
+                track.set_http1_request_capture(head);
+            }
+        }
         request.extensions_mut().insert(track);
         self.inner.call(request)
     }
@@ -89,24 +92,28 @@ where
             connect_track.set_client_hello(stream.get_mut().0.client_hello());
             connect_track.set_tls_version_negotiated(stream.get_ref().1.protocol_version());
 
-            let stream = match stream.get_ref().1.alpn_protocol() {
+            let (stream, http1) = match stream.get_ref().1.alpn_protocol() {
                 Some(b"h2") => {
                     tracing::debug!("negotiated ALPN protocol: HTTP/2");
                     let inspector = Http2Inspector::new(stream);
                     connect_track.set_http2_capture(inspector.capture());
-                    Inspector::Http2(inspector)
+                    (Inspector::Http2(inspector), None)
                 }
                 _ => {
                     tracing::debug!("negotiated ALPN protocol: HTTP/1.1 or not set");
-                    let inspector = Http1Inspector::new(stream);
-                    connect_track.set_http1_request_capture(inspector.request_capture());
-                    Inspector::Http1(inspector)
+                    let capture = Arc::new(Http1Capture::default());
+                    let inspector = Http1Inspector::new(stream, &capture);
+                    (Inspector::Http1(inspector), Some(capture))
                 }
             };
 
             Ok(AcceptOutcome::Serve {
                 stream,
-                service: TrackService::new(service, connect_track),
+                service: TrackService {
+                    inner: service,
+                    connection_track: connect_track,
+                    http1,
+                },
             })
         })
     }

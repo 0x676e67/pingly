@@ -6,24 +6,20 @@
 use std::{
     collections::VecDeque,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{Arc, Mutex, MutexGuard, OnceLock, Weak},
     task::{self, Poll},
     time::Instant,
 };
 
 use bytes::{Buf, BytesMut};
 use pin_project_lite::pin_project;
+use pingly::h2::{frame, frame::Frame, HTTP2_CLIENT_PREFACE};
 pub use pingly::tls::{ClientHello, ClientHelloBuffer};
-use pingly::{
-    h1::Http1HeadBuffer,
-    h2::{frame, frame::Frame, HTTP2_CLIENT_PREFACE},
-};
 use serde::Serialize;
 use tokio::io::{self, AsyncRead, AsyncWrite, ReadBuf};
 use tokio_rustls::server::TlsStream;
 
-/// Shared storage for one raw HTTP/1 request head.
-pub type Http1RequestCapture = Arc<OnceLock<Http1HeadBuffer>>;
+use super::http1::Http1Capture;
 
 /// Shared HTTP/2 events and the request streams waiting to be claimed by Hyper.
 #[derive(Clone, Default)]
@@ -540,22 +536,14 @@ where
 }
 
 pin_project! {
-    /// A TLS stream wrapper that captures an HTTP/1 request head for delayed analysis.
-    ///
-    /// The read path only locates the empty line ending the field section. Field validation and
-    /// owned model construction are deferred until the response is built. HTTP/1 message framing
-    /// is defined by
-    /// [RFC 9112, Section 2.1](https://www.rfc-editor.org/rfc/rfc9112.html#section-2.1).
+    /// Retains HTTP/1 framing for request-scoped, delayed analysis.
     pub struct Http1Inspector<I> {
         // TLS stream forwarded to Hyper.
         #[pin]
         inner: TlsStream<TlsInspector<I>>,
 
-        // Request bytes retained until the head completes or reaches its limit.
-        capture: Option<Http1HeadBuffer>,
-
-        // Completed raw head shared with response analysis.
-        request_capture: Http1RequestCapture,
+        // Hyper drops the service on upgrade. Never capture WebSocket data as HTTP.
+        capture: Weak<Http1Capture>,
     }
 }
 
@@ -565,18 +553,11 @@ where
 {
     /// Wraps a TLS stream with bounded HTTP/1 request-head capture.
     #[inline]
-    pub fn new(inner: TlsStream<TlsInspector<I>>) -> Self {
+    pub(super) fn new(inner: TlsStream<TlsInspector<I>>, capture: &Arc<Http1Capture>) -> Self {
         Self {
             inner,
-            capture: Some(Http1HeadBuffer::request()),
-            request_capture: Arc::new(OnceLock::new()),
+            capture: Arc::downgrade(capture),
         }
-    }
-
-    /// Returns the raw HTTP/1 request head shared with delayed analysis.
-    #[inline]
-    pub fn request_capture(&self) -> Http1RequestCapture {
-        self.request_capture.clone()
     }
 }
 
@@ -595,20 +576,8 @@ where
 
         let new_data = &buf.filled()[prev_len..];
         if !new_data.is_empty() {
-            if let Some(capture) = this.capture.as_mut() {
-                capture.extend(new_data);
-            }
-
-            let capture_ready = this
-                .capture
-                .as_ref()
-                .is_some_and(|capture| capture.is_complete() || capture.is_full());
-            if capture_ready {
-                if let Some(capture) = this.capture.take() {
-                    if this.request_capture.set(capture).is_err() {
-                        tracing::debug!("HTTP/1 request head was already captured");
-                    }
-                }
+            if let Some(capture) = this.capture.upgrade() {
+                capture.record(new_data);
             }
         }
 
