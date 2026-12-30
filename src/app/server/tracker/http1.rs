@@ -38,7 +38,12 @@ impl Default for Framing {
 impl Framing {
     // Each non-final chunk includes a CRLF after its data.
     // https://www.rfc-editor.org/rfc/rfc9112.html#section-7.1
-    fn after_chunk_size(line: &[u8]) -> Option<Self> {
+    fn after_chunk_size(mut line: &[u8]) -> Option<Self> {
+        // httparse counts leading zeros toward its 16-digit limit. Hyper limits
+        // the numeric value, so retain just one digit for a zero-sized chunk.
+        while matches!(line, [b'0', next, ..] if next.is_ascii_hexdigit()) {
+            line = &line[1..];
+        }
         let httparse::Status::Complete((_, size)) = httparse::parse_chunk_size(line).ok()? else {
             return None;
         };
@@ -168,6 +173,11 @@ mod tests {
                 b"8;ext=yes\r\nAB\r\n\r\nCD\r\n0\r\nEnd: yes\r\n\r\n",
             ),
             (chunked.as_slice(), None, b"0\r\n\r\n"),
+            (
+                chunked.as_slice(),
+                None,
+                b"00000000000000008;ext=yes\r\nAB\r\n\r\nCD\r\n00000000000000000\r\n\r\n",
+            ),
         ] {
             let rest = [body, NEXT].concat();
             for split in 0..=rest.len() {

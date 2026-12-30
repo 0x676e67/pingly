@@ -58,7 +58,7 @@ async fn pipelined_requests_skip_fixed_and_chunked_bodies_and_trailers() {
             "POST /api/http1 HTTP/1.1\r\nHost: localhost\r\nX-Id: fixed\r\nContent-Length: 8\r\n\r\n",
             "AB\r\n\r\nCD",
             "POST /api/http1 HTTP/1.1\r\nHost: localhost\r\nX-Id: chunked\r\nTransfer-Encoding: chunked\r\n\r\n",
-            "8;name=abc\r\nAB\r\n\r\nCD\r\n2\r\nxy\r\n0\r\nX-End: yes\r\n\r\n",
+            "00000000000000008;name=abc\r\nAB\r\n\r\nCD\r\n2\r\nxy\r\n0\r\nX-End: yes\r\n\r\n",
             "GET /api/http1 HTTP/1.1\r\nHost: localhost\r\nX-Id: final\r\n\r\n",
         );
         client.write_all(wire.as_bytes()).await.unwrap();
