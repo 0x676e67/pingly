@@ -447,10 +447,11 @@ where
 #[inline]
 pub(crate) async fn track(
     Extension(ConnectInfo(addr)): Extension<ConnectInfo<SocketAddr>>,
-    Extension(track): Extension<ConnectionTrack>,
+    Extension(mut track): Extension<ConnectionTrack>,
     #[cfg(target_os = "linux")] tcp_capture: Option<Extension<TcpCapture>>,
     req: Request<Body>,
 ) -> Result<ErasedJson> {
+    track.wait_for_http3_settings(addr).await;
     #[cfg(target_os = "linux")]
     let tcp_packets = if let Some(Extension(capture)) = tcp_capture {
         capture.connection_packets(addr)
@@ -525,9 +526,10 @@ pub(crate) async fn http2_track(
 #[inline]
 pub(crate) async fn http3_track(
     Extension(ConnectInfo(addr)): Extension<ConnectInfo<SocketAddr>>,
-    Extension(track): Extension<ConnectionTrack>,
+    Extension(mut track): Extension<ConnectionTrack>,
     req: Request<Body>,
 ) -> Result<ErasedJson> {
+    track.wait_for_http3_settings(addr).await;
     spawn_blocking_analysis(move || {
         ErasedJson::pretty(TrackInfo::new(Track::HTTP3, addr, req, track))
     })

@@ -1323,6 +1323,28 @@ impl ConnectionTrack {
         self.http3_capture = Some(Http3RequestCapture { capture, headers });
     }
 
+    /// Control and request streams can arrive independently. Only reports that
+    /// include an HTTP/3 fingerprint need the peer's SETTINGS before analysis.
+    /// https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.4.2
+    pub(in crate::server) async fn wait_for_http3_settings(&mut self, remote_addr: SocketAddr) {
+        const SETTINGS_CAPTURE_TIMEOUT: Duration = Duration::from_secs(5);
+        let Some(request) = &self.http3_capture else {
+            return;
+        };
+        if request.headers.get().is_none() {
+            self.http3_capture = None;
+            return;
+        }
+        let settings = request.capture.settings();
+        if tokio::time::timeout(SETTINGS_CAPTURE_TIMEOUT, settings.wait())
+            .await
+            .is_err()
+        {
+            tracing::debug!(%remote_addr, "HTTP/3 SETTINGS capture timed out");
+            self.http3_capture = None;
+        }
+    }
+
     /// Claims this request's HTTP/2 stream and returns its connection metadata.
     #[must_use]
     pub(in crate::server) fn claim_request<B>(&self, request: &Request<B>) -> Self {

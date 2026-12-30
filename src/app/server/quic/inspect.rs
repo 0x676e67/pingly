@@ -251,7 +251,7 @@ impl SettingsCapture {
     }
 
     /// Waits until the client SETTINGS frame has been captured.
-    pub(super) async fn wait(&self) {
+    pub(in crate::server) async fn wait(&self) {
         loop {
             if self.get().is_some() {
                 return;
@@ -992,7 +992,11 @@ impl<B: Buf> RecvStream for InspectedBidiStream<B> {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        self.recv.poll_data(cx)
+        let result = ready!(self.recv.poll_data(cx));
+        if let Ok(Some(bytes)) = &result {
+            super::body::observe(bytes);
+        }
+        Poll::Ready(result)
     }
 
     fn stop_sending(&mut self, error_code: u64) {
