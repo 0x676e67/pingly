@@ -11,7 +11,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::{
     body::Body,
     extract::{ConnectInfo, Query},
-    http::{header, HeaderMap, HeaderValue, Request, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{any, get},
@@ -181,8 +181,8 @@ const PUBLIC_ROUTES: &[PublicRoute] = &[
 
 static UI_DOCUMENT: LazyLock<Box<str>> = LazyLock::new(build_ui_document);
 
-pub(super) fn limits_request_body(path: &str) -> bool {
-    is_analysis_path(path)
+pub(super) fn limits_request_body<B>(request: &Request<B>) -> bool {
+    request.method() != Method::CONNECT && is_analysis_path(request.uri().path())
 }
 
 // Compression can change the transfer bytes without changing the UI document, so the
@@ -221,7 +221,7 @@ pub(crate) fn router(
         analysis
     };
 
-    let analysis = analysis.layer(middleware::from_fn(enforce_request_body_limit));
+    let analysis = analysis.layer(middleware::from_fn(check_analysis_request));
     let router = Router::new()
         .route(INDEX_PATH, get(index))
         .route(
@@ -262,7 +262,18 @@ async fn navigation_report(mut response: Response) -> Response {
     response
 }
 
-async fn enforce_request_body_limit(request: Request<Body>, next: Next) -> Response {
+async fn check_analysis_request(request: Request<Body>, next: Next) -> Response {
+    // A successful CONNECT would open a tunnel instead of returning an analysis report.
+    // https://www.rfc-editor.org/rfc/rfc9110.html#section-9.3.6
+    if request.method() == Method::CONNECT {
+        let allow = if request.uri().path() == NAVIGATION_PATH {
+            "GET, HEAD"
+        } else {
+            "GET, HEAD, POST, PUT, DELETE, OPTIONS, PATCH, TRACE"
+        };
+        return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, allow)]).into_response();
+    }
+
     let (parts, body) = request.into_parts();
 
     if request_body_length_exceeds(&parts.headers) {
@@ -404,6 +415,17 @@ pub(crate) async fn index(request_headers: HeaderMap) -> Response {
 
     response
 }
+
+/// Axum adds the empty body's length after the handler returns. A 304 could only
+/// advertise the corresponding 200 response's length, which depends on compression.
+/// https://www.rfc-editor.org/rfc/rfc9110.html#section-8.6
+pub(super) fn finalize_response(mut response: Response) -> Response {
+    if response.status() == StatusCode::NOT_MODIFIED {
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+    }
+    response
+}
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         tracing::warn!(%self, "server track error");

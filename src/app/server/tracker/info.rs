@@ -12,7 +12,7 @@ use axum::{
     http::{header::USER_AGENT, uri::Scheme, HeaderValue, Method, Request},
 };
 use pingly::{
-    h1::{Http1Head, RequestHead},
+    h1::{Http1Head, Http1HeadBuffer, RequestHead},
     h2::{
         frame::{HeadersFlagName, HeadersFrame, StreamDependency},
         AkamaiFingerprint, Frame, Http2Fingerprint,
@@ -27,8 +27,8 @@ use serde::{
 use tokio_rustls::rustls::ProtocolVersion;
 
 use super::inspector::{
-    ClientHello, ClientHelloBuffer, Http1RequestCapture, Http2Capture, Http2CaptureStatus,
-    Http2FrameDirection, Http2FrameEvent,
+    ClientHello, ClientHelloBuffer, Http2Capture, Http2CaptureStatus, Http2FrameDirection,
+    Http2FrameEvent,
 };
 use crate::server::quic::inspect::{
     serialize_quic_varint, HeadersCapture, Http3Capture, Http3EventCapture, Http3EventData,
@@ -465,8 +465,8 @@ pub struct ConnectionTrack {
     /// Raw TLS records retained until the ClientHello can be analyzed.
     client_hello: Option<ClientHelloCapture>,
 
-    /// Raw HTTP/1 request head shared with the stream inspector for delayed parsing.
-    http1_capture: Option<Http1RequestCapture>,
+    /// Raw HTTP/1 head claimed when Hyper dispatched this request.
+    http1_capture: Option<Arc<Http1HeadBuffer>>,
 
     /// Bidirectional HTTP/2 events and the stream selected for this request.
     http2_capture: Option<Http2RequestCapture>,
@@ -493,7 +493,7 @@ pub struct TrackInfo {
     #[serde(serialize_with = "serialize_method")]
     method: Method,
 
-    /// User-Agent request header, when present.
+    /// UTF-8 summary of User-Agent. The captured field retains its original bytes.
     #[serde(serialize_with = "serialize_user_agent")]
     user_agent: Option<HeaderValue>,
 
@@ -1298,10 +1298,10 @@ impl ConnectionTrack {
         self.client_hello = Some(ClientHelloCapture::Handshake(client_hello));
     }
 
-    /// Sets the raw HTTP/1 request head shared with delayed analysis.
+    /// Sets the raw head for this HTTP/1 request.
     #[inline]
-    pub fn set_http1_request_capture(&mut self, capture: Http1RequestCapture) {
-        self.http1_capture = Some(capture);
+    pub(super) fn set_http1_request_capture(&mut self, head: Http1HeadBuffer) {
+        self.http1_capture = Some(Arc::new(head));
     }
 
     /// Sets the HTTP/2 connection capture before individual requests are selected.
@@ -1409,8 +1409,7 @@ fn tls_track_info(
     Some(tls)
 }
 
-fn http1_track_info(capture: Http1RequestCapture) -> Option<Http1TrackInfo> {
-    let buffer = capture.get()?;
+fn http1_track_info(buffer: Arc<Http1HeadBuffer>) -> Option<Http1TrackInfo> {
     match buffer.parse() {
         Ok(Http1Head::Request(request)) => Some(Http1TrackInfo::new(request)),
         Ok(Http1Head::Response(_)) => {
@@ -1508,13 +1507,10 @@ fn serialize_user_agent<S>(value: &Option<HeaderValue>, serializer: S) -> Result
 where
     S: Serializer,
 {
-    match value {
-        Some(value) => value
-            .to_str()
-            .map_err(serde::ser::Error::custom)
-            .and_then(|s| serializer.serialize_str(s)),
-        None => serializer.serialize_none(),
-    }
+    value
+        .as_ref()
+        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
+        .serialize(serializer)
 }
 
 fn serialize_method<S>(method: &Method, serializer: S) -> Result<S::Ok, S::Error>
@@ -1582,11 +1578,8 @@ mod tests {
         let mut buffer = Http1HeadBuffer::request();
         assert_eq!(buffer.extend(wire), wire.len());
 
-        let capture = Arc::new(OnceLock::new());
-        capture.set(buffer).unwrap();
-
         let mut connection = ConnectionTrack::default();
-        connection.set_http1_request_capture(capture);
+        connection.set_http1_request_capture(buffer);
         let http1 = protocol_track_info(Track::HTTP1, connection, false)
             .http1
             .unwrap();
