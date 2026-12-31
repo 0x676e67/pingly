@@ -119,7 +119,7 @@ rcgen = { version = "0.13", default-features = false, features = [
     "aws_lc_rs",
     "pem",
 ], optional = true }
-rustls-acme = { version = "0.15.3", default-features = false, features = [
+rustls-acme = { version = "0.16.0", default-features = false, features = [
     "aws-lc-rs",
     "tls12",
     "tower",
